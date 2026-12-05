@@ -478,6 +478,72 @@ class ChunkDeltaToCurrentState(DataTransformFn):
         return data
 
 
+# Left TCP, right TCP, then head. Grippers [9] and [19], and padding [29:32], stay absolute.
+_RELROT_BLOCKS = ((0, 3, 9), (10, 13, 19), (20, 23, 29))
+
+
+def _relrot_active(action_mask: np.ndarray | None, xyz_lo: int, xyz_hi: int) -> bool:
+    if action_mask is None:
+        return True
+    return bool(np.all(np.asarray(action_mask)[..., xyz_lo:xyz_hi]))
+
+
+def _relrot_to_delta(actions: np.ndarray, state: np.ndarray, action_mask: np.ndarray | None) -> np.ndarray:
+    """xyz subtracted from the current state; rot6d is R_action @ R_state^T. Matches relrot.to_delta."""
+    out = np.array(actions, dtype=np.float64, copy=True)
+    s = np.asarray(state, dtype=np.float64)[..., None, :]
+    for xyz_lo, rot_lo, rot_hi in _RELROT_BLOCKS:
+        if not _relrot_active(action_mask, xyz_lo, rot_lo):
+            continue
+        out[..., xyz_lo:rot_lo] -= s[..., xyz_lo:rot_lo]
+        r_s = _rot6d_to_matrix(np.broadcast_to(s[..., rot_lo:rot_hi], out[..., rot_lo:rot_hi].shape))
+        r_a = _rot6d_to_matrix(out[..., rot_lo:rot_hi])
+        out[..., rot_lo:rot_hi] = _matrix_to_rot6d(np.einsum("...ij,...kj->...ik", r_a, r_s))
+    return out.astype(np.float32)
+
+
+def _relrot_from_delta(delta: np.ndarray, state: np.ndarray, action_mask: np.ndarray | None) -> np.ndarray:
+    """Inverse of _relrot_to_delta: a_xyz = s_xyz + d_xyz, R_action = R_delta @ R_state."""
+    out = np.array(delta, dtype=np.float64, copy=True)
+    s = np.asarray(state, dtype=np.float64)[..., None, :]
+    for xyz_lo, rot_lo, rot_hi in _RELROT_BLOCKS:
+        if not _relrot_active(action_mask, xyz_lo, rot_lo):
+            continue
+        out[..., xyz_lo:rot_lo] += s[..., xyz_lo:rot_lo]
+        r_s = _rot6d_to_matrix(np.broadcast_to(s[..., rot_lo:rot_hi], out[..., rot_lo:rot_hi].shape))
+        r_d = _rot6d_to_matrix(out[..., rot_lo:rot_hi])
+        out[..., rot_lo:rot_hi] = _matrix_to_rot6d(np.einsum("...ij,...jk->...ik", r_d, r_s))
+    return out.astype(np.float32)
+
+
+@dataclasses.dataclass(frozen=True)
+class RelRotDeltaActions(DataTransformFn):
+    """Training input: absolute action chunk -> pose relative to the current state.
+
+    Left, right and head each use a true relative rotation (not element-wise rot6d
+    subtraction). Grippers stay absolute. A pose block whose xyz dims are masked off,
+    including the taccap padding at [20:29], is left unchanged. The state itself is not
+    rewritten: the prompt still sees the current pose.
+    """
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "actions" not in data or "state" not in data or np.ndim(data["actions"]) < 2:
+            return data
+        data["actions"] = _relrot_to_delta(data["actions"], data["state"], data.get("action_mask"))
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class RelRotAbsoluteActions(DataTransformFn):
+    """Serving output: relative chunk -> absolute pose in the same frame as the state."""
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "actions" not in data or "state" not in data or np.ndim(data["actions"]) < 2:
+            return data
+        data["actions"] = _relrot_from_delta(data["actions"], data["state"], data.get("action_mask"))
+        return data
+
+
 @dataclasses.dataclass(frozen=True)
 class AbsoluteActions(DataTransformFn):
     """Repacks delta actions into absolute action space."""

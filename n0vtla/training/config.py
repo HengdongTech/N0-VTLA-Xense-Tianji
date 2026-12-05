@@ -463,13 +463,19 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
 
     The on-disk state and action use the canonical padded 32-dimensional EEF layout. Sensor
     slots are fixed across robot embodiments: missing RGB or tactile views are represented by
-    zero-valued placeholders with false image masks. Actions are converted from absolute EEF
-    poses to element-wise deltas while grippers and padding remain absolute.
+    zero-valued placeholders with false image masks.
+
+    ``relative_pose`` turns each absolute pose block into a pose relative to the current
+    state: xyz is subtracted, and rot6d becomes ``R_action @ R_state.T``. Left [0:9], right
+    [10:19] and head [20:29] are all included; grippers and [29:32] stay absolute. This is
+    the 29-dim head-view layout. Leave it off for taccap, which has no head pose and keeps
+    the element-wise ``make_bool_mask(9, -1, 9, -1, -12)`` delta.
     """
 
     default_prompt: str | None = None
     tolerance_s: float = 0.04
     use_delta_eef_actions: bool = True
+    relative_pose: bool = False
     action_sequence_keys: Sequence[str] = ("action",)
 
     @override
@@ -492,7 +498,13 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
         stats_transforms: list[_transforms.DataTransformFn] = [
             _transforms.RepackTransform({"state": "observation.state", "actions": "action"})
         ]
-        if self.use_delta_eef_actions:
+        if self.relative_pose:
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.RelRotDeltaActions()],
+                outputs=[_transforms.RelRotAbsoluteActions()],
+            )
+            stats_transforms.append(_transforms.RelRotDeltaActions())
+        elif self.use_delta_eef_actions:
             delta_action_mask = _transforms.make_bool_mask(9, -1, 9, -1, -12)
             data_transforms = data_transforms.push(
                 inputs=[_transforms.DeltaActions(delta_action_mask)],
@@ -844,7 +856,10 @@ _CONFIGS = [
         data=LeRobotCanonicalTaskTactileDataConfig(
             repo_id=os.environ.get("VTLA_DATASET_PATH", "/path/to/datasets/canonical_tactile_task"),
             tolerance_s=0.04,
-            use_delta_eef_actions=True,
+            # 29-dim head-view set: SE(3) relative pose for both hands and the head.
+            # Any other asset keeps the element-wise 20-dim delta.
+            relative_pose=os.environ.get("VTLA_ASSET_ID", os.environ.get("STAGE1_ASSET_ID", "")) == "xtac_umi_g1_29d",
+            use_delta_eef_actions=os.environ.get("VTLA_ASSET_ID", os.environ.get("STAGE1_ASSET_ID", "")) != "xtac_umi_g1_29d",
             default_prompt=os.environ.get("VTLA_DEFAULT_PROMPT", "Perform the task."),
             assets=AssetsConfig(
                 asset_id=os.environ.get("VTLA_ASSET_ID", "canonical_tactile_task"),
