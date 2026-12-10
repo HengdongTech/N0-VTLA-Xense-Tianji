@@ -20,7 +20,8 @@
 | 来源 | step | acc | nce |
 | --- | ---: | ---: | ---: |
 | `stage1-umi-huber-scratch-b384-20261204-1502` 末段 | ~30000 | **0.714** | 3.703 |
-| `stage1-umi-huber-scratch-b384-20261209-1458`（按原 30k 日程续训） | 30040 | **0.717** | 3.693 |
+| `stage1-umi-huber-scratch-b384-20261209-1458` 续训刚接上 | 30040 | **0.717** | 3.693 |
+| 同上，停训前 200 step 均值（2026-12-10 21:43 北京时间） | 36220–36400 | **0.728** | 3.675 |
 
 代码里 `acc` 的定义（`train_stage1.py` 的对称 InfoNCE）：
 
@@ -53,7 +54,7 @@ acc   = (logits.argmax(1) == labels).mean()   # 行方向 top-1
 | | nce | exp(nce) ≈ 等效难负样本数 |
 | --- | ---: | ---: |
 | 训练早期（示例） | ~5.3 | ~200 |
-| 当前 (~30k) | ~3.70 | **~40** |
+| 续训停在 36400 时 | ~3.675 | **~39** |
 
 在 **3072** 个候选里，模型已经把问题压到大约 **40 个**易混淆目标；这和「在 31 个候选里做 top-1」不是同一道题，但说明表征已经把绝大多数负样本推开了。
 
@@ -135,7 +136,9 @@ acc_paper_protocol  ≥  acc_train_log
 | --- | --- |
 | 训练脚本（InfoNCE / acc） | `/mnt/data/vtla-stage1-taccap-20261124/scripts/train_stage1.py` |
 | 30k 终点（Huber） | `/mnt/data/vtla-umi-29d-20261124/checkpoints/stage1-umi-huber-scratch-b384-20261204-1502/` |
-| 按原 30k 日程续训 | `/mnt/data/vtla-umi-29d-20261124/checkpoints/stage1-umi-huber-scratch-b384-20261209-1458/` |
+| 续训（停在 step 36400，最后完整存档 step 36000） | `/mnt/data/vtla-umi-29d-20261124/checkpoints/stage1-umi-huber-scratch-b384-20261209-1458/` |
+| 交给 Stage 2 的那份拷贝 | `/mnt/data/vtla-umi-29d-20261124/checkpoints/saved/stage1-umi-huber-scratch-b384-20261209-1458-step036000/` |
+| Stage 2 记录 | [`STAGE2_UMI_TRAINING_RECORD.md`](STAGE2_UMI_TRAINING_RECORD.md) |
 | 进度查询 | `/mnt/data/vtla-stage1-taccap-20261124/scripts/stage1_status.sh` |
 
 ---
@@ -158,3 +161,14 @@ acc_paper_protocol  ≥  acc_train_log
 ```
 
 `--schedule-steps 0`（默认）表示与 `--steps` 相同。
+
+## 8. 续训结果（2026-12-10 停在 step 36400）
+
+`stage1-umi-huber-scratch-b384-20261209-1458` 从 `step_030000` 接着训，余弦仍按原来的 30k 步，目标 60k。2026-12-10 21:45（北京时间）为了开 Stage 2，在 **step 36400** 收到 SIGTERM，没有跑完。最后一条日志（21:43）是 lr `1e-5`、loss **3.804**、nce **3.675**、rec **0.130**、acc **0.7285**、cos **0.474**。停之前 200 step 的均值：
+
+| step | loss | nce | rec | acc | cos | rec_rel |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30020–30200（刚接上） | 3.831 | 3.701 | 0.130 | 0.715 | 0.473 | 0.850 |
+| 36220–36400（停之前） | 3.804 | 3.675 | 0.129 | 0.728 | 0.474 | 0.846 |
+
+相对刚接上，nce 降了 0.026，acc 升了 1.3 个百分点，rec 几乎不动。曲线在 1e-5 上已经很平。磁盘上最后一份完整 checkpoint 是 **step 36000**（当时 nce 3.679、acc 0.727），Stage 2 用的就是这一份。step 36400 只写进了 `metrics.jsonl`，没有对应的 `step_036400`。

@@ -480,12 +480,13 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        repo_ids = (self.repo_id,)
-
+        # A one-element repo_ids tuple makes the loader take the multi-root path, which
+        # refuses prompt_from_task. One dataset stays on repo_id, same as Stage 1.
         repack_map: dict[str, str] = {key: key for key in cs.IMAGE_KEYS}
         repack_map["observation.state"] = "observation.state"
         repack_map["action"] = "action"
         repack_map["action_mask"] = "action_mask"
+        repack_map["prompt"] = "prompt"
         for key in cs.TACTILE_KEYS:
             repack_map[key + "_is_pad"] = key + "_is_pad"
 
@@ -521,7 +522,7 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
 
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            repo_ids=repo_ids,
+            repo_ids=None,
             repack_transforms=repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -861,6 +862,9 @@ _CONFIGS = [
             relative_pose=os.environ.get("VTLA_ASSET_ID", os.environ.get("STAGE1_ASSET_ID", "")) == "xtac_umi_g1_29d",
             use_delta_eef_actions=os.environ.get("VTLA_ASSET_ID", os.environ.get("STAGE1_ASSET_ID", "")) != "xtac_umi_g1_29d",
             default_prompt=os.environ.get("VTLA_DEFAULT_PROMPT", "Perform the task."),
+            # Multi-task sets (the 14 UMI tasks) use each episode's own task text.
+            # OptionalRepack drops prompt when a sample has none, so the default stays the fallback.
+            base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 asset_id=os.environ.get("VTLA_ASSET_ID", "canonical_tactile_task"),
             ),
