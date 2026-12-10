@@ -1,6 +1,6 @@
 # Stage 2 训练记录：UMI 29 维动作后训练
 
-记录时间：2026-12-10 22:00（北京时间）。这一轮还在跑，下面的 loss 是开头几百步，不是最终结果。
+记录时间：2026-12-10 22:53（北京时间）。这一轮还在跑，下面的 loss 是 warmup 期间的，不是最终结果。
 
 ## 状态
 
@@ -15,7 +15,7 @@
 | 激活 | `VTLA_NO_CKPT=1`，梯度检查点关闭，激活留在显存里。prefix KV cache 只有这时才真正生效 |
 | 学习率 | 500 步线性 warmup 到 `2e-5`，cosine 在 **step 20,000** 降到 `2e-6`，之后停在 `2e-6` |
 | 存档 | 每 20,000 步 |
-| 写文档时 | 开头约 4 秒/step，显存约 68 GB。2 个 epoch 大约 **7 天**，12 月 17 日晚上（北京时间）前后 |
+| 写文档时 | step 117，loss **0.107**，lr `4.7e-6`（还在 warmup）。约 **4.4 秒/step**，显存 **68 GB**，8 卡 100%。2 个 epoch 大约 **7.7 天**，12 月 18 日下午（北京时间）前后 |
 | 日志 | `/mnt/data/vtla-umi-29d-20261124/logs/stage2-umi-from-s1-36000-20261210-1442.log` |
 | checkpoint | `/mnt/data/vtla-umi-29d-20261124/checkpoints/vtla_tactile_posttrain/stage2-umi-from-s1-36000-20261210-1442/` |
 | 启动脚本 | `/mnt/data/vtla-umi-29d-20261124/launch_umi_stage2.sh` |
@@ -53,7 +53,7 @@ Stage 1 实验 `stage1-umi-huber-scratch-b384-20261209-1458` 在 step 36400 被�
 
 ## 为了能开这一轮改过的代码
 
-仓库 `n0vtla/training/config.py`（未提交）：
+仓库 `n0vtla/training/config.py`（已提交，`835d8e9`）：
 
 - `vtla_tactile_posttrain` 打开 `prompt_from_task`。14 个任务不能共用一句 `"Perform the task."`。
 - repack 保留 `prompt`。样本里没有 prompt 时 `OptionalRepack` 会丢掉这个键，单任务数据仍回退到 `VTLA_DEFAULT_PROMPT`。
@@ -69,6 +69,12 @@ Stage 1 实验 `stage1-umi-huber-scratch-b384-20261209-1458` 在 step 36400 被�
 
 `/home/u/Projects/N0-VTLA/assets/vtla_tactile_posttrain/xtac_umi_g1_29d` → `/mnt/data/vtla-umi-29d-20261124/assets/xtac_umi_g1_29d`
 
+## 梯度检查点
+
+训练脚本默认打开梯度检查点。前向时 PaliGemma 的语言模型、视觉塔和动作专家只留几个检查点，其余激活丢掉，反向再算一遍。显存因此少，batch 128 时大约 36 GB，但每步要重算主干。`VTLA_PREFIX_CACHE=1` 在检查点开着时不会生效：Hugging Face 会把 prefix 的 KV 丢掉。
+
+`...-1442` 设了 `VTLA_NO_CKPT=1`，检查点关闭。激活留在显存里，反向不再重算这些层，prefix KV 也可以缓存。显存升到约 68 GB。激活不写磁盘，只在这一步的前向和反向之间放在 GPU 上。
+
 ## 开头的 loss
 
-batch 64 那轮在 step 997 时 loss 大约 0.06。batch 128 重新从 step 0 开始，开头 loss 在 0.4–0.9，step 32 是 0.413，单步跳动仍然很大。显存约 37 GB，和 batch 64 时差不多。要等 warmup 结束（step 500）之后再看趋势。
+当前这轮（batch 256，检查点关闭）step 0 的 loss 是 0.77，step 117 是 **0.107**。单步仍在 0.07–0.12 之间跳动，warmup 要到 step 500 才结束。更早的 batch 64 在 step 997 时 loss 大约 0.06，那是另一轮、另一个 batch，不能和这里的步数直接比。
