@@ -6,19 +6,21 @@
 
 | 项 | 值 |
 | --- | --- |
-| 实验名 | `stage2-umi-from-s1-36000-20261210-1419` |
-| 启动 | 2026-12-10 22:19（北京时间），8×A800 |
+| 实验名 | `stage2-umi-from-s1-36000-20261210-1442` |
+| 启动 | 2026-12-10 22:42（北京时间），8×A800 |
 | 配置 | `vtla_tactile_posttrain` |
 | 起点 | Stage 1 `step_036000` 的触觉预测器，并进完整 `model.safetensors` |
-| 步数 | 20,000 |
-| 全局 batch | 128（每卡 16）。参考配方是 64；2026-12-10 22:18 把刚启动的 64 停掉，改成 128 重开。学习率没有跟着放大，仍是 warmup 到 `2e-5` |
-| 学习率 | 500 步线性 warmup 到 `2e-5`，再 cosine 到 `2e-6` |
-| 写文档时 | step 32，loss **0.413**，显存约 37 GB，8 卡在跑 |
-| 日志 | `/mnt/data/vtla-umi-29d-20261124/logs/stage2-umi-from-s1-36000-20261210-1419.log` |
-| checkpoint | `/mnt/data/vtla-umi-29d-20261124/checkpoints/vtla_tactile_posttrain/stage2-umi-from-s1-36000-20261210-1419/` |
+| 步数 | **149,592**，正好 2 个 epoch（19,147,876 帧 / batch 256 = 74,796 步/epoch） |
+| 全局 batch | 256（每卡 32） |
+| 激活 | `VTLA_NO_CKPT=1`，梯度检查点关闭，激活留在显存里。prefix KV cache 只有这时才真正生效 |
+| 学习率 | 500 步线性 warmup 到 `2e-5`，cosine 在 **step 20,000** 降到 `2e-6`，之后停在 `2e-6` |
+| 存档 | 每 20,000 步 |
+| 写文档时 | 开头约 4 秒/step，显存约 68 GB。2 个 epoch 大约 **7 天**，12 月 17 日晚上（北京时间）前后 |
+| 日志 | `/mnt/data/vtla-umi-29d-20261124/logs/stage2-umi-from-s1-36000-20261210-1442.log` |
+| checkpoint | `/mnt/data/vtla-umi-29d-20261124/checkpoints/vtla_tactile_posttrain/stage2-umi-from-s1-36000-20261210-1442/` |
 | 启动脚本 | `/mnt/data/vtla-umi-29d-20261124/launch_umi_stage2.sh` |
 
-21:45 那次（实验名带 `1345`）在建数据集时退出：`prompt_from_task` 被单元素的 `repo_ids` 当成多数据集，直接抛了 `NotImplementedError`。21:52 用全局 batch 64 拉起 `...-1352`，权重加载没有缺键。`embed_tokens.weight` 因为和 `lm_head` 绑在一起，在 safetensors 里多存了一份，加载时被记成 unexpected，数值与 `lm_head` 相同。这轮在 step 997 左右停掉（loss 约 0.06，warmup 已过），没有存过 checkpoint（每 5000 步才存）。22:18 起的是全局 batch 128。
+21:45 那次（实验名带 `1345`）在建数据集时退出：`prompt_from_task` 被单元素的 `repo_ids` 当成多数据集，直接抛了 `NotImplementedError`。21:52 用全局 batch 64 拉起 `...-1352`，权重加载没有缺键。`embed_tokens.weight` 因为和 `lm_head` 绑在一起，在 safetensors 里多存了一份，加载时被记成 unexpected，数值与 `lm_head` 相同。这轮在 step 997 左右停掉（loss 约 0.06，warmup 已过），没有存过 checkpoint。22:19 的 `...-1419` 是全局 batch 128、仍只训 20,000 步，跑到 step 417 后停掉，同样没有存档。22:40 的 `...-1440` 是 batch 128、检查点开着的 2 个 epoch，刚拉起就被停掉。22:42 的 `...-1442` 关掉检查点、batch 加到 256，仍是 2 个 epoch。
 
 ## 从哪一份 Stage 1 来
 
