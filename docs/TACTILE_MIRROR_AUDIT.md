@@ -2,6 +2,43 @@
 
 2026-11-24 22:41（北京时间）
 
+## 更正（2026-12-11）
+
+下文说 4 个 UMI 任务「在磁盘上是镜像的」，这和现在的磁盘不符。2026-11-24 21:50（北京时间），这 4 个任务的触觉已经按左右翻转从源文件重编码，替换进了数据集，记录在 `dataset/meta/tactile_hflip_applied.json`（重编码清单在 `hflip_staging/hflip_reencode.jsonl`）。那份记录写明不要再传给 `--hflip-tactile-tasks`。
+
+之后的 UMI Stage 1（从 `stage1-umi-headview-b384-20261124-1545` 起，包括 `stage1-umi-huber-scratch-b384-20261209-1458`）和 Stage 2 `stage2-umi-from-s1-36000-20261210-1442` 仍然带着这 4 个任务的翻转。日志都是 `tactile mirrored back in 3574 episodes`。所以模型看到的这 3,574 个 episode 是镜像的，其余 10 个任务是正常方向。
+
+2026-12-11 的实测（蓝边左减右，正数是正常方向）：
+
+| 位置 | 4 个任务 | 其余任务 |
+|---|---|---|
+| 磁盘上的训练分段（14 个任务、四路各抽 4 个文件的第一帧） | +23 ～ +133，全部为正 | +5 ～ +141，全部为正 |
+| 送进模型的触觉（`restrict_to_episodes` 加 `create_torch_dataset`，基线、当前、未来三帧） | `remove-oring-b` −29 ～ −133，`operate-tape-measure` −31 ～ −101 | `remove-oring-a` +31 ～ +110 |
+
+第 6 节的端到端验证（`remove-oring-b` −55 → +55）是在磁盘替换之前做的，现在方向正好相反。
+
+决定：Stage 2 保持和 Stage 1 同一个翻转，不改训练，两阶段看到的像素一致。部署时如果要和训练对上，这 4 个任务的触觉要左右翻转后再送进模型，其余任务不翻。`scripts/train_stage2_umi.py` 的注释里「mirrored on disk」也是旧说法，没有改脚本。
+
+## 更正（2026-12-11）
+
+下面的核查写于 11 月 24 日 22:41。之后磁盘上的数据变了，文中「磁盘上是镜像的」这一点不再成立。
+
+- **11 月 24 日 13:50（UTC）**，这 4 个 UMI 任务（`install-compression-spring-b`、`operate-tape-measure`、`press-rubber-plug`、`remove-oring-b`）的触觉已按左右翻转重新编码并替换进 `dataset/`，见 `meta/tactile_hflip_applied.json`（184 个文件）。那份记录里写着「不要再传给 `--hflip-tactile-tasks`」。
+- **现在磁盘上**：14 个任务、四路触觉的蓝边左减右全部为正（4 个任务是 +55 到 +62，和其余任务同向）。
+- **但训练仍带着翻转参数**：`launch_umi_stage1.sh` 和 `launch_umi_stage2.sh` 都对这 4 个任务传了 `HFLIP_TACTILE`，日志里写着 `tactile mirrored back in 3574 episodes`。用 Stage 2 的加载器取样本实测，送进模型的触觉在这 4 个任务上是负的，其余任务是正的：
+
+| 任务 | 是否翻转 | 送进模型的蓝边左减右（四路） |
+|---|---|---|
+| `remove-oring-b` | 是 | −55、−29、−132、−55 |
+| `operate-tape-measure` | 是 | −60、−62、−101、−31 |
+| `remove-oring-a` | 否 | +58、+32、+110、+72 |
+
+也就是说，当前训练里这 4 个任务（3,574 个 episode，帧数的 28.7%）的触觉是镜像着送进模型的，其余 10 个任务方向正常。
+
+- **决定**：Stage 1（至 step 36,000）和 Stage 2 用的是同一个翻转函数、同一份任务名单、同样的 3,574 个 episode，两个阶段之间像素一致，所以 Stage 2 保持现状继续跑，不改训练参数。
+- **后果**：模型在这 4 个任务上学到的剪切方向与其余任务相反。部署时如果要和训练对上，这 4 个任务的触觉要先左右翻转再送进模型，其余任务不翻。下文第 4、5 节讲的是镜像为什么会有害，仍然适用。
+- 第一轮 taccap 的 `operate-shoe-box-b` 没有做过磁盘重编码，下面关于它的描述不受影响。
+
 ## 结论
 
 - **UMI 头部视角数据（第二轮 Stage 1）**：14 个任务中有 4 个的触觉帧是左右镜像的，共 3,574 / 11,807 个 episode（30.3%），帧数占 28.7%。公开合集上传的源文件本身就是这样，不是我们重编码引入的。翻转参数已经写进 `scripts/launch_umi_stage1.sh`，等待进程 pid 217237 在跑。第二轮训练还没开始，这 4 个任务还没有进入训练。
