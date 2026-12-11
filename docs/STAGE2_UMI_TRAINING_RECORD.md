@@ -41,7 +41,7 @@ Stage 1 实验 `stage1-umi-huber-scratch-b384-20261209-1458` 在 step 36400 被�
 | --- | --- |
 | 数据 | `/mnt/data/vtla-umi-29d-20261124/dataset` |
 | 子集 | `action_train_episodes.json`：11,807 个 episode，19,147,876 帧 |
-| 触觉翻转 | 4 个任务、3,574 个 episode，加载时左右翻转，与 Stage 1 相同 |
+| 触觉翻转 | 4 个任务、3,574 个 episode，加载时左右翻转，与 Stage 1 相同。磁盘上这 4 个任务已经是正常方向，所以模型看到的是镜像，见 [`TACTILE_MIRROR_AUDIT.md`](TACTILE_MIRROR_AUDIT.md) 的更正 |
 | 归一化 | `assets/xtac_umi_g1_29d/norm_stats.json`（11,807 条，`relrot29`） |
 | 动作 | `VTLA_ASSET_ID=xtac_umi_g1_29d` 时走相对旋转：左手、右手、头显相对当前状态；夹爪保持原值 |
 | prompt | 每条 episode 自己的任务文本 |
