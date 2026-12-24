@@ -28,6 +28,7 @@ import faulthandler
 import gc
 import itertools
 import logging
+import math
 import os
 import platform
 import shutil
@@ -160,7 +161,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         return
 
     # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
+    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
         # Create temporary directory for atomic checkpoint saving
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
@@ -174,14 +175,26 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
         safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
 
-        # Save optimizer state using PyTorch format
-        torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
+        if getattr(getattr(model_to_save, "config", None), "tactile_encoder_type", "dinov2") == "sparsh_vitb16":
+            import json as _json
+            from n0vtla.models_pytorch.checkpoint_io import SPARSH_METADATA_FILENAME, build_sparsh_metadata
 
-        # Save training metadata (avoid saving full config to prevent JAX/Flax compatibility issues)
+            (tmp_ckpt_dir / SPARSH_METADATA_FILENAME).write_text(
+                _json.dumps(build_sparsh_metadata(model_to_save), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # Save optimizer state + RNG boundaries using PyTorch format
+        from n0vtla.models_pytorch.checkpoint_io import capture_rng_state
+
+        torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
         metadata = {
             "global_step": global_step,
             "config": dataclasses.asdict(config),
             "timestamp": time.time(),
+            "param_group_count": len(optimizer.param_groups),
+            "param_group_names": [pg.get("name", f"group_{i}") for i, pg in enumerate(optimizer.param_groups)],
+            "rng_state": capture_rng_state(),
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
 
@@ -229,8 +242,14 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
 
         if safetensors_path.exists():
             model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-            safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
-            logging.info("Loaded model state from safetensors format")
+            if getattr(getattr(model_to_load, "config", None), "tactile_encoder_type", "dinov2") == "sparsh_vitb16":
+                from n0vtla.models_pytorch.checkpoint_io import load_checkpoint_with_mode
+
+                load_checkpoint_with_mode(model_to_load, safetensors_path, mode="resume_sparsh")
+                logging.info("Loaded Sparsh model state via strict resume_sparsh loader")
+            else:
+                safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
+                logging.info("Loaded model state from safetensors format")
         else:
             raise FileNotFoundError(f"No model checkpoint found at {ckpt_dir}")
 
@@ -248,15 +267,32 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         else:
             raise FileNotFoundError(f"No optimizer checkpoint found at {ckpt_dir}")
 
+        # Load metadata BEFORE optimizer validation
+        logging.info("Loading metadata...")
+        metadata = torch.load(ckpt_dir / "metadata.pt", map_location="cpu", weights_only=False)
+        if getattr(model_to_load.config, "tactile_encoder_type", None) == "sparsh_vitb16":
+            group_names = [pg["name"] for pg in optimizer.param_groups]
+            saved_names = [pg.get("param_names") for pg in optimizer_state_dict["param_groups"]]
+            if saved_names != [pg["param_names"] for pg in optimizer.param_groups]:
+                raise ValueError("Sparsh optimizer parameter names or ordering changed on resume")
+            if metadata.get("param_group_names") != group_names:
+                raise ValueError("Sparsh optimizer groups changed. Use weights-only initialization for Phase B.")
+        expected_groups = metadata.get("param_group_count")
+        if expected_groups is not None and int(expected_groups) != len(optimizer.param_groups):
+            raise ValueError(
+                f"Optimizer param_group_count mismatch on resume: checkpoint={expected_groups}, "
+                f"current={len(optimizer.param_groups)}"
+            )
         optimizer.load_state_dict(optimizer_state_dict)
         del optimizer_state_dict
         torch.cuda.empty_cache()
         gc.collect()
         log_memory_usage(device, latest_step, "after_loading_optimizer")
 
-        # Load metadata
-        logging.info("Loading metadata...")
-        metadata = torch.load(ckpt_dir / "metadata.pt", map_location=device, weights_only=False)
+        if "rng_state" in metadata:
+            from n0vtla.models_pytorch.checkpoint_io import restore_rng_state
+
+            restore_rng_state(metadata["rng_state"])
         global_step = metadata.get("global_step", latest_step)
         del metadata
         torch.cuda.empty_cache()
@@ -424,7 +460,11 @@ def train_loop(config: _config.TrainConfig):
         for i in range(min(5, batch_size)):
             # Concatenate all camera views horizontally for this batch item
             # Convert from NCHW to NHWC format for wandb
-            img_concatenated = torch.cat([img[i].permute(1, 2, 0) for img in sample_batch["image"].values()], axis=1)
+            # Precomputed Sparsh pairs are HWC6 and cannot be concatenated with CHW3 RGB.
+            img_concatenated = torch.cat([
+                img[i].permute(1, 2, 0) for k, img in sample_batch["image"].items()
+                if not k.endswith(".sparsh6")
+            ], axis=1)
             img_concatenated = img_concatenated.cpu().numpy()
             images_to_log.append(wandb.Image(img_concatenated))
 
@@ -471,9 +511,9 @@ def train_loop(config: _config.TrainConfig):
     # VTLA_NO_CKPT=1 skips gradient checkpointing entirely — REQUIRED for use_prefix_cache
     # (HF silently drops the prefix KV under checkpointing; equiv-verified lossless without it).
     # Trade: more activation memory, less recompute — pair with a batch size probe.
-    if os.environ.get("VTLA_NO_CKPT") == "1":
+    if getattr(model, "use_prefix_cache", False) or os.environ.get("VTLA_NO_CKPT") == "1":
         enable_gradient_checkpointing = False
-        logging.info("VTLA_NO_CKPT=1: gradient checkpointing DISABLED (prefix-KV-cache mode)")
+        logging.info("Gradient checkpointing disabled by prefix cache or VTLA_NO_CKPT")
     elif hasattr(model, "gradient_checkpointing_enable"):
         enable_gradient_checkpointing = True
         model.gradient_checkpointing_enable()
@@ -520,6 +560,38 @@ def train_loop(config: _config.TrainConfig):
                          f"(z_proj + z_gate stay trainable)")
 
 
+    is_sparsh_model = str(getattr(model_cfg, "tactile_encoder_type", "dinov2")) == "sparsh_vitb16"
+    sparsh_phase_cfg = None
+    if is_sparsh_model:
+        from n0vtla.training.sparsh_phases import SparshPhaseConfig, apply_sparsh_phase_freezing
+
+        phase_name = os.environ.get("SPARSH_PHASE", "phase_a").lower()
+        if phase_name not in ("phase_a", "phase_b"):
+            raise ValueError(f"Invalid SPARSH_PHASE: {phase_name}")
+        if not resuming and not config.pytorch_weight_path:
+            raise ValueError("Sparsh training requires a pretrained checkpoint directory")
+        default_cfg = (
+            SparshPhaseConfig.phase_b_default()
+            if phase_name == "phase_b"
+            else SparshPhaseConfig.phase_a_default()
+        )
+        sparsh_phase_cfg = SparshPhaseConfig(
+            phase=default_cfg.phase,
+            new_branch_lr=float(os.environ.get("SPARSH_NEW_LR", str(default_cfg.new_branch_lr))),
+            expert_lr=float(os.environ.get("SPARSH_EXPERT_LR", str(default_cfg.expert_lr))),
+            vlm_lr=float(os.environ.get("SPARSH_VLM_LR", str(default_cfg.vlm_lr))),
+            weight_decay=float(config.optimizer.weight_decay),
+            vlm_weight_decay=float(config.optimizer.weight_decay),
+            vl_dropout_start=float(os.environ.get("SPARSH_VL_DROPOUT_START", str(default_cfg.vl_dropout_start))),
+            vl_dropout_end=float(getattr(model_cfg, "vl_dropout_prob", default_cfg.vl_dropout_end)),
+            phase_a_steps=int(os.environ.get("SPARSH_PHASE_A_STEPS", str(default_cfg.phase_a_steps))),
+            alignment_steps=int(os.environ.get("SPARSH_ALIGNMENT_STEPS", str(default_cfg.alignment_steps))),
+        )
+        # Apply requires_grad BEFORE DDP wrapping so static_graph buckets reflect frozen tensors accurately.
+        freeze_counts = apply_sparsh_phase_freezing(model, sparsh_phase_cfg)
+        if is_main:
+            logging.info("Sparsh phase=%s parameter freezing applied pre-DDP: %s", sparsh_phase_cfg.phase, freeze_counts)
+
     skip_ddp_init_sync = use_ddp and (config.pytorch_weight_path is not None or resuming)
     if use_ddp:
         if is_main:
@@ -533,22 +605,28 @@ def train_loop(config: _config.TrainConfig):
             init_sync=not skip_ddp_init_sync,
             find_unused_parameters=True,  # Disable for memory efficiency
             gradient_as_bucket_view=True,  # Enable for memory efficiency
-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
+            static_graph=world_size >= 8 and not is_sparsh_model,  # Missing views can activate null_g.
         )
         trace_debug("ddp_ready")
 
     # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
+    if config.pytorch_weight_path is not None and not resuming:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        missing, unexpected = safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model),
-            model_path,
-            strict=False,
-        )
-        if missing or unexpected:
-            logging.info(f"Loaded base weights with missing keys={missing}, unexpected keys={unexpected}")
+        raw_target = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+        if is_sparsh_model:
+            from n0vtla.models_pytorch.checkpoint_io import load_checkpoint_with_mode
+
+            # Phase B starts from Phase A model weights with a fresh optimizer and schedule.
+            mode = "resume_sparsh" if sparsh_phase_cfg.phase == "phase_b" else "init_from_n0_base"
+            load_report = load_checkpoint_with_mode(raw_target, model_path, mode=mode)
+            if is_main:
+                logging.info("Sparsh weight initialization: %s", load_report)
+        else:
+            missing, unexpected = safetensors.torch.load_model(raw_target, model_path, strict=False)
+            if missing or unexpected:
+                logging.info(f"Loaded base weights with missing keys={missing}, unexpected keys={unexpected}")
         logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
         if use_ddp:
             # DDP was wrapped with init_sync=False and the strict=False load leaves keys missing
@@ -584,7 +662,17 @@ def train_loop(config: _config.TrainConfig):
     phase_a_steps = int(os.environ.get("VTLA_PHASE_A_STEPS", "0"))
     phase_ramp_steps = int(os.environ.get("VTLA_PHASE_RAMP_STEPS", "500"))
     raw_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-    if phase_a_steps > 0:
+    if sparsh_phase_cfg is not None:
+        from n0vtla.training.sparsh_phases import build_sparsh_optimizer_param_groups
+
+        param_groups, _sparsh_param_id_map = build_sparsh_optimizer_param_groups(raw_model, sparsh_phase_cfg)
+        if is_main:
+            logging.info(
+                "Sparsh optimizer built (%s): groups=%s",
+                sparsh_phase_cfg.phase,
+                [(g["name"], len(g["params"]), g["lr"]) for g in param_groups],
+            )
+    elif phase_a_steps > 0:
         feat_prefixes = ("tactile_predictor.", "tactile_encoder.")
         zwire_prefixes = ("z_proj.",)
         base_params, feat_params, zwire_params = [], [], []
@@ -703,32 +791,46 @@ def train_loop(config: _config.TrainConfig):
             actions = actions.to(device)  # noqa: PLW2901
             trace_step0("step0 batch moved_to_device")
 
-            # Update LR (per-group scale for the predictor group, 1.0 otherwise). Phase-A curriculum:
-            # feat group lr=0 and vl mask 1.0 during phase A; z_proj full lr in A, scaled after;
-            # mask ramps 1.0 -> config value over phase_ramp_steps at the boundary.
-            in_phase_a = phase_a_steps > 0 and global_step < phase_a_steps
-            for pg in optim.param_groups:
-                scale = pg.get("lr_scale", 1.0)
+            # Update LR: Sparsh per-group schedule vs legacy DINOv2 schedule.
+            if sparsh_phase_cfg is not None:
+                from n0vtla.training.sparsh_phases import compute_vl_dropout_schedule, masked_action_mse
+
+                valid = observation.action_loss_mask
+                if valid is None or valid.dtype != torch.bool or valid.shape != actions.shape:
+                    raise ValueError("Sparsh training requires a Boolean action_loss_mask matching actions")
+                # Invalid targets must not leak into valid outputs via attention on noisy actions.
+                actions = actions.masked_fill(~valid, 0)
+                aligning = sparsh_phase_cfg.aligning(global_step)
+                raw_model._audit_sparsh = is_main and global_step % config.log_interval == 0
+                lr_ratio = lr_schedule(global_step) / max(peak_lr, 1e-12)
+                for pg in optim.param_groups:
+                    held = aligning and pg["name"] == "action_expert"
+                    pg["lr"] = 0.0 if held else float(pg["base_lr"]) * lr_ratio
+                raw_model._vl_dropout_override = compute_vl_dropout_schedule(global_step, sparsh_phase_cfg)
+            else:
+                in_phase_a = phase_a_steps > 0 and global_step < phase_a_steps
+                for pg in optim.param_groups:
+                    scale = pg.get("lr_scale", 1.0)
+                    if phase_a_steps > 0:
+                        if pg.get("phase_frozen") and in_phase_a:
+                            scale = 0.0
+                        elif pg.get("phase_zwire") and in_phase_a:
+                            scale = 1.0
+                    pg["lr"] = lr_schedule(global_step) * scale
                 if phase_a_steps > 0:
-                    if pg.get("phase_frozen") and in_phase_a:
-                        scale = 0.0
-                    elif pg.get("phase_zwire") and in_phase_a:
-                        scale = 1.0
-                pg["lr"] = lr_schedule(global_step) * scale
-            if phase_a_steps > 0:
-                if in_phase_a:
-                    raw_model._vl_dropout_override = 1.0
-                elif global_step < phase_a_steps + phase_ramp_steps:
-                    frac = (global_step - phase_a_steps) / max(phase_ramp_steps, 1)
-                    cfg_p = float(getattr(raw_model.config, "vl_dropout_prob", 0.0))
-                    raw_model._vl_dropout_override = 1.0 + (cfg_p - 1.0) * frac
-                else:
-                    raw_model._vl_dropout_override = None
-                if is_main and global_step in (phase_a_steps, phase_a_steps + phase_ramp_steps):
-                    logging.info(
-                        f"phase-A curriculum: boundary at step={global_step} "
-                        f"(feat unfrozen, vl mask {'ramping' if global_step == phase_a_steps else 'at config value'})"
-                    )
+                    if in_phase_a:
+                        raw_model._vl_dropout_override = 1.0
+                    elif global_step < phase_a_steps + phase_ramp_steps:
+                        frac = (global_step - phase_a_steps) / max(phase_ramp_steps, 1)
+                        cfg_p = float(getattr(raw_model.config, "vl_dropout_prob", 0.0))
+                        raw_model._vl_dropout_override = 1.0 + (cfg_p - 1.0) * frac
+                    else:
+                        raw_model._vl_dropout_override = None
+                    if is_main and global_step in (phase_a_steps, phase_a_steps + phase_ramp_steps):
+                        logging.info(
+                            f"phase-A curriculum: boundary at step={global_step} "
+                            f"(feat unfrozen, vl mask {'ramping' if global_step == phase_a_steps else 'at config value'})"
+                        )
 
             # Forward pass
             losses = model(observation, actions)
@@ -738,6 +840,10 @@ def train_loop(config: _config.TrainConfig):
                 losses = torch.stack(losses)
             elif not isinstance(losses, torch.Tensor):
                 losses = torch.tensor(losses, device=device, dtype=torch.float32)
+
+            if sparsh_phase_cfg is not None:
+                losses = masked_action_mse(losses, valid)
+                raw_model._last_loss_parts = {"act": float(losses.detach().mean())}
 
             # Sample-loss clip (opt-in via VTLA_SAMPLE_LOSS_CLIP>0): zero-weight outlier samples
             # in the batch mean. Real manipulation corpora have heavy tails — state-jump chunks
@@ -796,14 +902,37 @@ def train_loop(config: _config.TrainConfig):
             if global_step < 5 and is_main and torch.cuda.is_available() and not use_ddp:
                 log_memory_usage(device, global_step, "after_backward")
 
-            # Gradient clipping
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+            # Gradient clipping: Sparsh clips strictly over trainable optimizer params.
+            if sparsh_phase_cfg is not None:
+                from n0vtla.training.sparsh_phases import audit_param_groups, clip_trainable_grad_norm_
+
+                if aligning:
+                    # Keep DDP buckets stable and backpropagate through the expert to z.
+                    # grad=None also skips AdamW moments, weight decay and gradient clipping.
+                    for pg in optim.param_groups:
+                        if pg["name"] == "action_expert":
+                            for param in pg["params"]:
+                                param.grad = None
+                grad_norm, clip_ratio = clip_trainable_grad_norm_(
+                    optim, max_norm=config.optimizer.clip_gradient_norm
+                )
+                if raw_model._audit_sparsh:
+                    audit = audit_param_groups(
+                        raw_model,
+                        optim,
+                        pre_clip_grad_norm=float(grad_norm),
+                        clip_ratio=float(clip_ratio),
+                        vl_dropout_prob=getattr(raw_model, "_vl_dropout_override", None),
+                    )
+                    logging.info("Sparsh param audit step=%d: %s", global_step, audit)
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
             trace_step0("step0 clip_done")
 
             # Non-finite guard: a bf16 overflow makes clip_coef 0 or NaN, and one poisoned
             # optim.step() is enough to wreck the rest of the run. grad_norm is identical on all
             # ranks (it is computed on allreduced grads), so skipping the step is DDP-consistent.
-            if not torch.isfinite(grad_norm):
+            if not math.isfinite(float(grad_norm)):
                 nonfinite_grad_skips += 1
                 if is_main:
                     logging.warning(

@@ -70,8 +70,25 @@ class N0VTLAConfig(Pi0Config):
     #                     expert suffix, with no gate.
     # The two concat modes require tactile_predictor_enabled=False.
     tactile_mode: str = "latent"
+    tactile_encoder_type: str = "dinov2"      # "dinov2" (default) | "sparsh_vitb16"
+    tactile_sparsh_ckpt: str | None = None    # path to Sparsh .safetensors when tactile_encoder_type="sparsh_vitb16"
+    tactile_sparsh_sha256: str | None = None  # optional strict SHA256 digest pin for Sparsh ckpt
+    tactile_prev_offset: int | None = None    # legacy frame-offset fallback (only when timestamps unavailable)
+    prev_delta_s: float = 0.1                 # physical history window (seconds) for [curr, prev]
+    allow_missing_prev_fallback: bool = True  # when prev invalid/absent, fallback to curr & log telemetry
+    tactile_input_encoding: str = "openpi_rgb_minus1_1"  # "uint8_rgb_0_255" | "float_rgb_0_1" | "openpi_rgb_minus1_1"
+    tactile_view_embed: bool = False          # optional per-view embedding added to g (by fixed sensor ID)
+    tactile_view_keys: tuple[str, ...] = (
+        "left_wrist_left_tactile",
+        "left_wrist_right_tactile",
+        "right_wrist_left_tactile",
+        "right_wrist_right_tactile",
+    )
     n_latent: int = 5
-    tactile_pool_grid: int = 3          # 1 + pool_grid**2 tokens for g (default DINOv2 layout)
+    tactile_pool_grid: int | tuple[int, int] = 3  # 1 + ph*pw tokens for g
+    tactile_pooling_mode: str | None = None   # "register_only" | "register_plus_3x3" | "register_plus_4x3" | "full_patch"
+    tactile_proj_type: str = "linear"         # "linear" | "mlp"
+    tactile_use_input_layernorm: bool = True
     predictor_n_layers: int = 2
     predictor_n_heads: int = 8
     predictor_loss_weight: float = 0.5      # reserved (anchored-unfreeze λ); inert
@@ -85,13 +102,12 @@ class N0VTLAConfig(Pi0Config):
     #                (tactile_predictor.vl_query_adapter) — only present in C-mode checkpoints.
     predictor_arch: str = "joint_kv"
 
-    # Gate the latent tokens behind a zero-initialised scalar. True creates the
-    # Parameter self.z_gate (torch.zeros(1)); _embed_suffix_with_z multiplies z_w by it at
-    # the single entry point (covers BOTH the training forward AND the sampler, which both route
-    # z_w through _embed_suffix_with_z). At init 0 the z block is muted (suffix == the base-policy
-    # suffix, bitwise), so the action expert starts exactly at the pretrained base-policy behaviour and
-    # the gate opens under gradient. Pure scalar, NO tanh, init 0. The Parameter is created ONLY
-    # when this flag is True, so a gate-OFF checkpoint's state_dict key set is byte-unchanged.
+    # Mutually exclusive gate configurations:
+    #   "scalar_zero_gate"       : random z_proj + scalar Parameter z_gate=0 (legacy z_gate_zero_init=True)
+    #   "zero_output_projection" : zero-init z_proj (weight=0, bias=0), no zero scalar gate
+    #   "small_nonzero_gate"     : random z_proj + non-zero scalar Parameter z_gate=z_gate_init_value
+    tactile_gate_mode: str = "scalar_zero_gate"
+    z_gate_init_value: float = 0.0
     z_gate_zero_init: bool = False
     # Vision-language dropout. During training each sample in the batch, chosen
     # independently with probability p, has its suffix→prefix attention block fully masked (action
@@ -122,17 +138,17 @@ class N0VTLAConfig(Pi0Config):
     def load_pytorch(self, train_config, weight_path: str):
         """Serve/eval load path: build N0VTLAPolicy and load the trained weights.
 
-        Overrides BaseModelConfig.load_pytorch so the predictor submodules are instantiated and
-        populated on serve/eval (create_trained_policy does not run the train-script
-        monkey-patch); see the comment below for why the base hardcoded-PI0Pytorch path fails.
+        For Sparsh policies, enforces fail-closed ``inference_sparsh`` loading with
+        metadata and Teacher verification (never silently falling back to strict=False).
         """
-        # Base BaseModelConfig.load_pytorch (models/model.py:286) hardcodes PI0Pytorch, which
-        # for a predictor checkpoint would silently leave the predictor submodules unloaded on the
-        # serve/eval path (create_trained_policy does NOT run the train-script monkey-patch).
-        # Build the predictor class here so serve/eval load the trained predictor weights.
+        from n0vtla.models_pytorch.checkpoint_io import load_checkpoint_with_mode
         import safetensors.torch as _st
 
         model = N0VTLAPolicy(config=train_config.model)
+        if str(getattr(train_config.model, "tactile_encoder_type", "dinov2")) == "sparsh_vitb16":
+            load_checkpoint_with_mode(model, weight_path, mode="inference_sparsh")
+            return model
+
         missing, unexpected = _st.load_model(model, weight_path, strict=False)
         if missing or unexpected:
             import logging
@@ -149,6 +165,56 @@ class N0VTLAConfig(Pi0Config):
 # loaders run with strict=False, which would silently leave the renamed submodule randomly
 # initialized. Rewriting the keys as they come in keeps those checkpoints loadable.
 _LEGACY_KEY_PREFIXES = (("tactile_prior.", "tactile_predictor."),)
+
+
+def _build_tactile_encoder(config, llm_dim: int, pool_grid: int | tuple[int, int]):
+    """Instantiate the configured tactile encoder (DINOv2 default or Sparsh ViT-B/16)."""
+    enc_type = str(getattr(config, "tactile_encoder_type", "dinov2"))
+    if enc_type == "dinov2":
+        from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
+
+        if not isinstance(pool_grid, int):
+            raise ValueError(f"FrozenDINOv2TactileEncoder requires int pool_grid, got {pool_grid!r}")
+        return FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+    if enc_type == "sparsh_vitb16":
+        from n0vtla.models_pytorch.tactile_encoder import FrozenSparshViTTactileEncoder
+
+        return FrozenSparshViTTactileEncoder(
+            llm_dim=llm_dim,
+            ckpt_path=getattr(config, "tactile_sparsh_ckpt", None),
+            pool_grid=pool_grid,
+            pooling_mode=getattr(config, "tactile_pooling_mode", None),
+            proj_type=getattr(config, "tactile_proj_type", "linear"),
+            use_input_layernorm=bool(getattr(config, "tactile_use_input_layernorm", True)),
+            allow_random_backbone=bool(getattr(config, "_allow_random_sparsh_backbone", False)),
+            expected_sha256=getattr(config, "tactile_sparsh_sha256", None),
+        )
+    raise ValueError(f"Unknown tactile_encoder_type={enc_type!r} (expected 'dinov2' or 'sparsh_vitb16')")
+
+
+def load_n0_base_weights_into_sparsh_policy(
+    model: "N0VTLAPolicy",
+    n0_base_safetensors: str,
+    reset_predictor: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Load stock N0-VTLA base weights via explicit allowlist without corrupting Sparsh branches.
+
+    Routes through ``checkpoint_io.load_checkpoint_with_mode(..., mode='init_from_n0_base')``:
+    - Enforces prefix allowlist (paligemma_with_expert / action_* / time_mlp_*).
+    - Canonicalizes legacy keys (tactile_prior.* -> tactile_predictor.*) before filtering.
+    - Explicitly rejects unexpected unknown keys or wrong checkpoint formats.
+    - Actively re-initializes all newly added branches (including z_gate and z_proj).
+    - Verifies bit-exact Sparsh Teacher backbone preservation.
+    """
+    if not reset_predictor:
+        raise ValueError(
+            "load_n0_base_weights_into_sparsh_policy with reset_predictor=False is forbidden for "
+            "N0->Sparsh migration because DINOv2 predictor/projection weights cannot align with Sparsh."
+        )
+    from n0vtla.models_pytorch.checkpoint_io import load_checkpoint_with_mode
+
+    report = load_checkpoint_with_mode(model, n0_base_safetensors, mode="init_from_n0_base")
+    return list(report["reinitialized_tactile_params"]), []
 
 
 def _remap_legacy_predictor_keys(
@@ -171,6 +237,12 @@ class N0VTLAPolicy(PI0Pytorch):
     def __init__(self, config) -> None:
         super().__init__(config)
         self.tactile_predictor_enabled = bool(getattr(config, "tactile_predictor_enabled", False))
+        if getattr(config, "tactile_encoder_type", None) == "sparsh_vitb16":
+            if not self.tactile_predictor_enabled or getattr(config, "tactile_mode", "latent") != "latent":
+                raise ValueError("Sparsh requires the latent tactile predictor")
+            views = tuple(config.tactile_view_keys)
+            if not views or len(set(views)) != len(views) or views != tuple(config.tactile_image_keys):
+                raise ValueError("Sparsh requires unique, matching tactile_view_keys and tactile_image_keys")
         # Phase-3 prefix-KV-cache optimization (see N0VTLAConfig.use_prefix_cache). Read as
         # an INSTANCE flag so a verify/bench harness can flip it at runtime on a fixed model.
         # Harmless when the predictor is gated off (only the predictor forward/sample paths read it).
@@ -183,35 +255,41 @@ class N0VTLAPolicy(PI0Pytorch):
         # frame 0 alongside the current "<view>_tactile". v0 loads only [baseline(frame0),
         # current]; there is NO future frame.
         self.BASELINE_SUFFIX = ".baseline"
-        # Future frame (tac_{t+H}) key suffix — emitted by the input transform only for a
-        # length-3 delta_timestamps stack (policies/flexiv_policy.py::_split_tactile_stack). Absent
-        # in v0/e2e (2-frame stack), so _last_tac_f stays None there.
+        self.PREV_SUFFIX = ".prev"
         self.FUTURE_SUFFIX = ".future"
-        # Tactile stashes: written by _preprocess_observation, read by the predictor forward/sample
-        # paths (_compute_z).
+        self.SPARSH6_SUFFIX = ".sparsh6"
+        self.SPARSH6_PREV_SUFFIX = ".sparsh6_prev"
+        # Note on concurrency: these per-forward tactile stashes assume one forward/sample
+        # invocation at a time per policy instance (not thread-shared concurrent inference).
         self._last_tac_t: dict[str, torch.Tensor] | None = None
         self._last_tac_0: dict[str, torch.Tensor] | None = None
-        self._last_tac_f: dict[str, torch.Tensor] | None = None  # stage-1 future frames (else None)
-        self._last_g_mask: torch.Tensor | None = None  # (B, N_g) from _build_g; g→expert pad mask
-        # Per-step loss-parts stash for EXTERNAL logging: written by _forward_predictor, read by the
-        # trainer (not by this class). v0 holds only {"act": ...}; RESERVED to also carry the
-        # Phase-2 predictor-loss parts. Safe to ignore if you are not wiring up loss logging.
+        self._last_tac_prev: dict[str, torch.Tensor] | None = None
+        self._last_tac_f: dict[str, torch.Tensor] | None = None
+        self._last_tac_sparsh6: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask_0: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask_prev: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask_f: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask_sparsh6: dict[str, torch.Tensor] | None = None
+        self._last_tac_mask_sparsh6_prev: dict[str, torch.Tensor] | None = None
+        self._last_g_mask: torch.Tensor | None = None
+        self._last_prev_fallback_count: int = 0
         self._last_loss_parts: dict[str, float] = {}
 
         # --- baseline tactile-injection modes (ablation; see N0VTLAConfig.tactile_mode) ---
         self.tactile_mode = str(getattr(config, "tactile_mode", "latent"))
         if self.tactile_mode != "latent":
             assert not self.tactile_predictor_enabled, "concat modes exclude the z/predictor path"
-            from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
             llm_dim = self.paligemma_with_expert.paligemma.config.hidden_size
-            pool_grid = int(getattr(config, "tactile_pool_grid", 3))
-            self.tactile_encoder = FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+            pool_grid = getattr(config, "tactile_pool_grid", 3)
+            self.tactile_encoder = _build_tactile_encoder(config, llm_dim=llm_dim, pool_grid=pool_grid)
             assert self.tactile_encoder.out_dim == llm_dim
+            if bool(getattr(config, "tactile_view_embed", False)):
+                view_keys = tuple(getattr(config, "tactile_view_keys", ()) or ())
+                n_views = max(len(view_keys), len(getattr(config, "tactile_image_keys", ()) or ()), 4)
+                self.tactile_view_embed = nn.Parameter(torch.zeros(n_views, 1, llm_dim))
+                nn.init.normal_(self.tactile_view_embed, std=0.02)
             if self.tactile_mode == "expert_concat":
-                # ZERO-INIT projection, NO gate: step 0 == the base policy (g contributes exactly
-                # nothing) while grad_W = delta·g^T != 0 from the first step — the one-sided-zero
-                # unlock (codex review), avoiding both the zero-gate multiplicative deadlock and
-                # a 0.1x-random noise injection.
                 self.g_proj = nn.Linear(llm_dim, self.action_in_proj.out_features)
                 nn.init.zeros_(self.g_proj.weight)
                 nn.init.zeros_(self.g_proj.bias)
@@ -222,22 +300,21 @@ class N0VTLAPolicy(PI0Pytorch):
             return
 
         # --- predictor submodules (only when enabled) ---
-        from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
         from n0vtla.models_pytorch.tactile_predictor import TactileActionPredictor
 
         llm_dim = self.paligemma_with_expert.paligemma.config.hidden_size
         n_latent = int(getattr(config, "n_latent", 5))
-        pool_grid = int(getattr(config, "tactile_pool_grid", 3))
+        pool_grid = getattr(config, "tactile_pool_grid", 3)
 
-        # Frozen DINOv2 tactile encoder -> (B, n_tokens, llm_dim). n_tokens = 1 + pool_grid**2.
-        # v0 has NO z* target, so n_latent is INDEPENDENT of the encoder token count (no pairing
-        # constraint). g (encoder tokens) is only the Predictor's key/value; z stays n_latent.
-        self.tactile_encoder = FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+        self.tactile_encoder = _build_tactile_encoder(config, llm_dim=llm_dim, pool_grid=pool_grid)
         assert self.tactile_encoder.out_dim == llm_dim
+        if bool(getattr(config, "tactile_view_embed", False)):
+            view_keys = tuple(getattr(config, "tactile_view_keys", ()) or ())
+            n_views = max(len(view_keys), len(getattr(config, "tactile_image_keys", ()) or ()), 4)
+            self.tactile_view_embed = nn.Parameter(torch.zeros(n_views, 1, llm_dim))
+            if str(getattr(config, "tactile_encoder_type", "dinov2")) == "sparsh_vitb16":
+                nn.init.normal_(self.tactile_view_embed, std=0.02)
 
-        # Predictor: n_latent learned queries -> z (B, n_latent, llm_dim). predictor_arch selects the
-        # kv layout: "joint_kv" (A) cross-attends [vl_ctx ; g]; "tactile_kv" (C) cross-attends
-        # g ONLY with vl_ctx demoted to a query conditioner (see tactile_predictor.py).
         self.tactile_predictor = TactileActionPredictor(
             hidden_dim=llm_dim,
             n_latent=n_latent,
@@ -245,20 +322,36 @@ class N0VTLAPolicy(PI0Pytorch):
             n_heads=int(getattr(config, "predictor_n_heads", 8)),
             predictor_arch=str(getattr(config, "predictor_arch", "joint_kv")),
         )
-        # Checkpoints written before the tactile_prior -> tactile_predictor rename carry
-        # "tactile_prior.*" keys. Remap them on the way in so older weights still load, whichever
-        # entrypoint does the loading (safetensors.load_model routes through load_state_dict too).
-        self.register_load_state_dict_pre_hook(_remap_legacy_predictor_keys)
-        # z is produced in llm_dim (to match z* for the cosine loss); project to the
-        # action-expert width before injecting as suffix tokens.
+        # Only register the legacy tactile_prior.* pre-hook for legacy DINOv2 loading;
+        # Sparsh uses strict checkpoint_io key canonicalization before filtering.
+        if str(getattr(config, "tactile_encoder_type", "dinov2")) != "sparsh_vitb16":
+            self.register_load_state_dict_pre_hook(_remap_legacy_predictor_keys)
         self.z_proj = nn.Linear(llm_dim, self.action_in_proj.out_features)
 
-        # state_dict key set is byte-unchanged. At init 0 -> z_w muted -> suffix == the base-policy
-        # suffix (bitwise), so stage-2 starts exactly at the pretrained base-policy action behavior and
-        # the gate opens under gradient. Applied at the single _embed_suffix_with_z entry point.
+        enc_type = str(getattr(config, "tactile_encoder_type", "dinov2"))
         self.z_gate_zero_init = bool(getattr(config, "z_gate_zero_init", False))
-        if self.z_gate_zero_init:
-            self.z_gate = nn.Parameter(torch.zeros(1))
+        self.tactile_gate_mode = str(getattr(config, "tactile_gate_mode", "scalar_zero_gate"))
+        if enc_type == "dinov2":
+            if self.z_gate_zero_init:
+                self.z_gate = nn.Parameter(torch.zeros(1))
+        else:
+            if self.tactile_gate_mode == "scalar_zero_gate":
+                self.z_gate = nn.Parameter(torch.zeros(1))
+            elif self.tactile_gate_mode == "zero_output_projection":
+                if self.z_gate_zero_init:
+                    raise ValueError(
+                        "Invalid double-zero gate configuration: zero_output_projection cannot "
+                        "be combined with z_gate_zero_init=True."
+                    )
+                nn.init.zeros_(self.z_proj.weight)
+                nn.init.zeros_(self.z_proj.bias)
+            elif self.tactile_gate_mode == "small_nonzero_gate":
+                gate_val = float(getattr(config, "z_gate_init_value", 0.05))
+                if gate_val == 0.0:
+                    raise ValueError("tactile_gate_mode='small_nonzero_gate' requires non-zero z_gate_init_value")
+                self.z_gate = nn.Parameter(torch.full((1,), gate_val))
+            else:
+                raise ValueError(f"Unsupported tactile_gate_mode={self.tactile_gate_mode!r}")
 
         # g→expert raw-tactile anchor: project the
         # encoder tokens g DIRECTLY into the action expert, bypassing the trainable predictor, so the
@@ -275,28 +368,33 @@ class N0VTLAPolicy(PI0Pytorch):
     # Tactile key discovery (generalize to N views; never hardcode 2)
     # ------------------------------------------------------------------
     def _tactile_keys(self, images: dict) -> list[str]:
-        """The tactile view keys present as CURRENT frames in the observation image dict.
+        """Return tactile view base keys present in ``images`` in canonical fixed order.
 
-        Prefers the configured ``tactile_image_keys`` (authoritative, ordered), else falls
-        back to any key ending in ``_tactile``. Generalizes to N views (2 single-arm,
-        4 dual-arm) — no hardcoded count.
+        Prefers ``tactile_view_keys`` / ``tactile_image_keys`` so dict insertion order never
+        perturbs view order or positional embeddings. Unconfigured custom keys are sorted.
         """
+        enc_type = str(getattr(self.config, "tactile_encoder_type", "dinov2"))
         configured = tuple(getattr(self.config, "tactile_image_keys", ()) or ())
+        if enc_type == "sparsh_vitb16":
+            configured = tuple(getattr(self.config, "tactile_view_keys", ()) or configured)
+        sparsh6_suffix = getattr(self, "SPARSH6_SUFFIX", ".sparsh6")
         if configured:
-            return [k for k in configured if k in images]
-        return [k for k in images if isinstance(k, str) and k.endswith("_tactile")]
+            return [
+                k for k in configured
+                if k in images or (enc_type == "sparsh_vitb16" and k + sparsh6_suffix in images)
+            ]
+        return sorted({
+            k.removesuffix(sparsh6_suffix) for k in images
+            if isinstance(k, str) and k.removesuffix(sparsh6_suffix).endswith("_tactile")
+        })
 
     # ------------------------------------------------------------------
-    # Override: pop tactile (current/baseline/future) BEFORE base preprocessing
+    # Override: pop tactile (current/baseline/prev/future/sparsh6) BEFORE base preprocessing
     # ------------------------------------------------------------------
     def _preprocess_observation(self, observation, *, train: bool = True):
-        """Pop tactile (current + baseline) from ``observation.images`` by key naming, then
-        delegate to the base.
-
-        Implements the latent branch, minus the future
-        frame (v0 is unsupervised). The tactile tensors are POPPED before
-        ``super()._preprocess_observation`` so they never reach SigLIP; the predictor path
-        re-encodes them via the frozen DINOv2 encoder.
+        """Pop tactile keys from ``observation.images`` BEFORE ``super()._preprocess_observation``
+        so they never reach SigLIP, while retaining ALL current, baseline, prev, future, and
+        precomputed ``.sparsh6`` masks cleanly.
 
         Gate OFF -> straight delegation (byte-identical to base).
         """
@@ -304,104 +402,218 @@ class N0VTLAPolicy(PI0Pytorch):
             return super()._preprocess_observation(observation, train=train)
 
         if hasattr(observation, "images"):
-            # Work on dictionary copies so repeated forwards receive the same tactile inputs.
-            # Observation stores plain dictionary references, and popping from them would mutate
-            # the caller's object.
             observation = observation.replace(
                 images=dict(observation.images),
                 image_masks=dict(observation.image_masks)
                 if getattr(observation, "image_masks", None) is not None
                 else observation.image_masks,
             )
-            # NHWC -> NCHW guard for float inputs; the base
-            # preprocessing only auto-permutes uint8. DINOv2 expects (B, 3, H, W).
+            # NHWC -> NCHW guard for 3ch and 6ch tactile / image inputs.
             for k, img in list(observation.images.items()):
-                if img.ndim == 4 and img.shape[-1] == 3 and img.shape[1] != 3:
+                if img.ndim == 4 and img.shape[-1] in (3, 6) and img.shape[1] not in (3, 6):
                     observation.images[k] = img.permute(0, 3, 1, 2).contiguous()
 
             tac_t: dict[str, torch.Tensor] = {}
             tac_0: dict[str, torch.Tensor] = {}
+            tac_prev: dict[str, torch.Tensor] = {}
             tac_f: dict[str, torch.Tensor] = {}
-            # Per-view validity masks. CanonicalTactileInputs emits a zero PLACEHOLDER (image_mask=
-            # False) for any tactile view a platform lacks, to keep batch keys uniform across mixed
-            # embodiments. We MUST retain those masks (not discard them) so _build_g/
-            # _future_flow can exclude placeholder views by MASK, not key-presence — else a no-tactile
-            # row (e.g. a umi entry, or single-arm's 2 absent right-hand views) is treated as real
-            # tactile and pollutes InfoNCE/recon (migration-review critical fix). mask is (B,) per
-            # view; a missing mask -> treat that view as all-real.
+            tac_sparsh6: dict[str, torch.Tensor] = {}
             tac_mask: dict[str, torch.Tensor] = {}
+            tac_mask_0: dict[str, torch.Tensor] = {}
+            tac_mask_prev: dict[str, torch.Tensor] = {}
             tac_mask_f: dict[str, torch.Tensor] = {}
-            has_masks = hasattr(observation, "image_masks")
+            tac_mask_sparsh6: dict[str, torch.Tensor] = {}
+            tac_mask_sparsh6_prev: dict[str, torch.Tensor] = {}
+            has_masks = hasattr(observation, "image_masks") and observation.image_masks is not None
+
             for k in self._tactile_keys(observation.images):
-                tac_t[k] = observation.images.pop(k)
-                mk = observation.image_masks.pop(k, None) if has_masks else None
-                if mk is not None:
-                    tac_mask[k] = mk
+                s6k = k + self.SPARSH6_SUFFIX
+                if s6k in observation.images:
+                    tac_sparsh6[k] = observation.images.pop(s6k)
+                    if has_masks:
+                        ms6 = observation.image_masks.pop(s6k, None)
+                        if ms6 is not None:
+                            tac_mask_sparsh6[k] = ms6
+                        ms6_p = observation.image_masks.pop(k + self.SPARSH6_PREV_SUFFIX, None)
+                        if ms6_p is not None:
+                            tac_mask_sparsh6_prev[k] = ms6_p
+                if k in observation.images:
+                    tac_t[k] = observation.images.pop(k)
+                    mk = observation.image_masks.pop(k, None) if has_masks else None
+                    if mk is not None:
+                        tac_mask[k] = mk
                 bk = k + self.BASELINE_SUFFIX
                 if bk in observation.images:
                     tac_0[k] = observation.images.pop(bk)
-                    if has_masks:
-                        observation.image_masks.pop(bk, None)
-                # Stage-1 future frame (present only for a 3-frame stack); absent in v0/e2e.
+                    mbk = observation.image_masks.pop(bk, None) if has_masks else None
+                    if mbk is not None:
+                        tac_mask_0[k] = mbk
+                pk = k + self.PREV_SUFFIX
+                if pk in observation.images:
+                    tac_prev[k] = observation.images.pop(pk)
+                    mpk = observation.image_masks.pop(pk, None) if has_masks else None
+                    if mpk is not None:
+                        tac_mask_prev[k] = mpk
                 fk = k + self.FUTURE_SUFFIX
                 if fk in observation.images:
                     tac_f[k] = observation.images.pop(fk)
                     mfk = observation.image_masks.pop(fk, None) if has_masks else None
                     if mfk is not None:
                         tac_mask_f[k] = mfk
+
             self._last_tac_t = tac_t or None
             self._last_tac_0 = tac_0 or None
+            self._last_tac_prev = tac_prev or None
             self._last_tac_f = tac_f or None
+            self._last_tac_sparsh6 = tac_sparsh6 or None
             self._last_tac_mask = tac_mask or None
+            self._last_tac_mask_0 = tac_mask_0 or None
+            self._last_tac_mask_prev = tac_mask_prev or None
             self._last_tac_mask_f = tac_mask_f or None
+            self._last_tac_mask_sparsh6 = tac_mask_sparsh6 or None
+            self._last_tac_mask_sparsh6_prev = tac_mask_sparsh6_prev or None
         else:
-            self._last_tac_t = self._last_tac_0 = self._last_tac_f = None
-            self._last_tac_mask = self._last_tac_mask_f = None
+            self._last_tac_t = self._last_tac_0 = self._last_tac_prev = self._last_tac_f = None
+            self._last_tac_sparsh6 = None
+            self._last_tac_mask = self._last_tac_mask_0 = self._last_tac_mask_prev = self._last_tac_mask_f = None
+            self._last_tac_mask_sparsh6 = self._last_tac_mask_sparsh6_prev = None
 
         return super()._preprocess_observation(observation, train=train)
 
-    # ------------------------------------------------------------------
-    # Predictor helpers
-    # ------------------------------------------------------------------
     def _build_g(self, tac_t: dict, tac_0: dict):
-        """g = concat over views of DINOv2(tac_t - tac_0). Returns (g|None, g_mask|None, has_tac(B,)).
+        """Encode tactile inputs into concatenated view tokens ``g`` and per-token mask ``g_mask``.
 
-        ``g_mask`` (B, n_tokens*V) bool marks tokens from REAL (non-placeholder) tactile views. A
-        placeholder view (image_mask=False, see _preprocess_observation) is STILL encoded into g so
-        the token layout stays batch-uniform across mixed embodiments, but g_mask=False there so
-        ``tactile_predictor``'s cross-attn does NOT attend it (migration-review fix; by MASK not
-        key-presence). A missing per-view mask (all-real) -> all-True (back-compat).
-        ``has_tac`` (B,) = the row has >=1 real tactile view (reserved for the Phase-2 contact gate).
-
-        Includes the per-view mask.
-
-        Side effect: stashes ``self._last_g_mask = g_mask`` for the g→expert suffix injection
-        (_forward_predictor / _sample_actions_predictor read it right after _compute_z). A stash, not a
-        return-signature change, because _compute_z's 3-tuple unpack is frozen by external
-        scripts (eval_stage1_predictor.py / probe_z_tactile_dependence.py) that must not be touched.
+        Enforces:
+        - ``valid_view = current_valid & baseline_valid`` per sample and per view.
+        - Fixed sensor ID lookup in ``tactile_view_embed`` (never positional index).
+        - Explicit encoding & strict preprocessing contract for Sparsh inputs.
+        - Neutral zeroed tokens for invalid views so corrupted placeholders never leak.
         """
-        keys = [k for k in tac_t if k in tac_0]
-        if not keys:
+        tac_sparsh6 = getattr(self, "_last_tac_sparsh6", None) or {}
+        raw_keys = [k for k in tac_t if k in tac_0]
+        if tac_sparsh6:
+            ordered_keys = list(dict.fromkeys([*tac_sparsh6.keys(), *raw_keys]))
+        else:
+            ordered_keys = raw_keys
+
+        if not ordered_keys:
             self._last_g_mask = None
+            self._last_prev_fallback_count = 0
             any_img = next(iter(tac_t.values()), None)
-            B = any_img.shape[0] if any_img is not None else 0
-            return None, None, torch.zeros(B, dtype=torch.bool)
-        view_masks = getattr(self, "_last_tac_mask", None) or {}
-        toks, tmask = [], []
-        for k in keys:
-            diff = tac_t[k].float() - tac_0[k].float()
-            tok = self.tactile_encoder(diff)                # (B, n_tokens, D)
-            toks.append(tok)
-            rk = view_masks.get(k)
-            if rk is None:
-                rk = torch.ones(tok.shape[0], dtype=torch.bool, device=tok.device)
+            B = int(any_img.shape[0]) if any_img is not None else 0
+            if any_img is not None:
+                device = any_img.device
             else:
-                rk = rk.to(device=tok.device, dtype=torch.bool).reshape(-1)
-            tmask.append(rk[:, None].expand(-1, tok.shape[1]))   # (B, n_tokens)
-        g = torch.cat(toks, dim=1)                          # (B, n_tokens * V, D)
-        g_mask = torch.cat(tmask, dim=1)                    # (B, n_tokens * V)
-        has_tac = g_mask.any(dim=1)                         # (B,)
+                try:
+                    device = next(self.parameters()).device
+                except StopIteration:
+                    device = torch.device("cpu")
+            return None, None, torch.zeros(B, dtype=torch.bool, device=device)
+
+        enc_type = str(getattr(self.config, "tactile_encoder_type", "dinov2"))
+        view_masks = getattr(self, "_last_tac_mask", None) or {}
+        bg_masks = getattr(self, "_last_tac_mask_0", None) or {}
+        prev_masks = getattr(self, "_last_tac_mask_prev", None) or {}
+        tac_prev = getattr(self, "_last_tac_prev", None) or {}
+        s6_masks = getattr(self, "_last_tac_mask_sparsh6", None) or {}
+        s6_prev_masks = getattr(self, "_last_tac_mask_sparsh6_prev", None) or {}
+
+        configured_views = tuple(
+            getattr(self.config, "tactile_view_keys", ())
+            or getattr(self.config, "tactile_image_keys", ())
+            or ()
+        )
+        view_id_map = {name: i for i, name in enumerate(configured_views)}
+        view_embed = getattr(self, "tactile_view_embed", None)
+
+        input_encoding = str(getattr(self.config, "tactile_input_encoding", "openpi_rgb_minus1_1"))
+        allow_prev_fallback = bool(getattr(self.config, "allow_missing_prev_fallback", True))
+
+        toks, tmask = [], []
+        prev_fallback_total = 0
+        for idx, k in enumerate(ordered_keys):
+            if k in tac_sparsh6:
+                pair_6ch = tac_sparsh6[k]
+                if k not in s6_masks or k not in s6_prev_masks:
+                    raise ValueError(f"Missing Sparsh validity masks for {k}")
+                rk = s6_masks[k].to(device=pair_6ch.device, dtype=torch.bool).reshape(pair_6ch.shape[0])
+                prev_ok = s6_prev_masks[k].to(device=rk.device, dtype=torch.bool).reshape_as(rk)
+                fallback = rk & ~prev_ok
+                # Avoid ViT forwards for whole missing camera slots (common for single-arm data).
+                n_missing, active = torch.stack((fallback.sum(), rk.sum())).tolist()
+                if n_missing:
+                    if not allow_prev_fallback:
+                        raise ValueError(f"Missing Sparsh history for {k} ({n_missing} rows)")
+                    prev_fallback_total += n_missing
+                    pair_6ch = pair_6ch.clone()
+                    pair_6ch[fallback, 3:] = pair_6ch[fallback, :3]
+                if active:
+                    tok = self.tactile_encoder(pair_6ch)
+                else:
+                    enc = self.tactile_encoder
+                    tok = pair_6ch.new_zeros((rk.shape[0], enc.n_tokens, enc.out_dim))
+            elif enc_type == "sparsh_vitb16":
+                from n0vtla.models_pytorch.sparsh_preprocess import build_sparsh_pair
+
+                c_m = view_masks.get(k)
+                b_m = bg_masks.get(k)
+                p_m = prev_masks.get(k)
+                prev_img = tac_prev.get(k)
+                pair_6ch, rk, pair_stats = build_sparsh_pair(
+                    tac_t[k],
+                    prev_img,
+                    tac_0[k],
+                    encoding=input_encoding,  # type: ignore[arg-type]
+                    layout="bchw",
+                    curr_valid=c_m,
+                    bg_valid=b_m,
+                    prev_valid=p_m,
+                    allow_missing_prev_fallback=allow_prev_fallback,
+                )
+                prev_fallback_total += int(pair_stats.get("prev_fallback_count", 0))
+                tok = self.tactile_encoder(pair_6ch)
+            else:
+                diff = tac_t[k].float() - tac_0[k].float()
+                tok = self.tactile_encoder(diff)
+                c_m = view_masks.get(k)
+                b_m = bg_masks.get(k)
+                if c_m is None and b_m is None:
+                    rk = torch.ones(tok.shape[0], dtype=torch.bool, device=tok.device)
+                elif c_m is None:
+                    rk = b_m.to(device=tok.device, dtype=torch.bool).reshape(-1)
+                elif b_m is None:
+                    rk = c_m.to(device=tok.device, dtype=torch.bool).reshape(-1)
+                else:
+                    rk = (c_m.to(device=tok.device, dtype=torch.bool).reshape(-1)) & (
+                        b_m.to(device=tok.device, dtype=torch.bool).reshape(-1)
+                    )
+
+            # Isolate invalid views cleanly before adding view embeddings.
+            tok = tok * rk.to(dtype=tok.dtype)[:, None, None]
+            if view_embed is not None:
+                if enc_type == "sparsh_vitb16":
+                    if k not in view_id_map:
+                        raise KeyError(
+                            f"Tactile key {k!r} missing from fixed tactile_view_keys={configured_views}"
+                        )
+                    v_idx = view_id_map[k]
+                else:
+                    v_idx = view_id_map.get(k, idx)
+                if v_idx >= view_embed.shape[0]:
+                    raise ValueError(
+                        f"tactile_view_embed rows ({view_embed.shape[0]}) smaller than view index {v_idx} for {k!r}"
+                    )
+                ve = view_embed[v_idx].to(dtype=tok.dtype, device=tok.device).unsqueeze(0)
+                tok = tok + ve * rk.to(dtype=tok.dtype)[:, None, None]
+
+            toks.append(tok)
+            tmask.append(rk[:, None].expand(-1, tok.shape[1]))
+
+        g = torch.cat(toks, dim=1)
+        g_mask = torch.cat(tmask, dim=1)
+        has_tac = g_mask.any(dim=1)
         self._last_g_mask = g_mask
+        self._last_prev_fallback_count = prev_fallback_total
         return g, g_mask, has_tac
 
     # ------------------------------------------------------------------
@@ -485,11 +697,15 @@ class N0VTLAPolicy(PI0Pytorch):
         device = a_embs.device
         z = z.to(a_embs.dtype)
         # (_forward_predictor training + _denoise_step_with_z sampling), so gating here covers both.
-        # At init 0 -> z is fully muted -> embs == the base-policy suffix (bitwise). dtype-aligned
-        # to z_w. Absent (gate off) -> no-op, byte-unchanged.
+        # Zero gate mutes token content, but the extra attention positions remain.
+        audit = self.training and getattr(self, "_audit_sparsh", False)
+        if audit:
+            self._z_proj_rms = z.detach().float().square().mean().sqrt().item()
         gate = getattr(self, "z_gate", None)
         if gate is not None:
             z = z * gate.to(z.dtype)
+        if audit:
+            self._gated_z_rms = z.detach().float().square().mean().sqrt().item()
         z_pad = torch.ones(B, M, dtype=a_pad.dtype, device=device)
         # z is a new attention block after the prefix: first token 1 (block start), rest 0.
         z_att = torch.zeros(B, M, dtype=a_att.dtype, device=device)
@@ -564,30 +780,30 @@ class N0VTLAPolicy(PI0Pytorch):
         tac_t = self._last_tac_t or {}
         tac_0 = self._last_tac_0 or {}
         g, g_mask, has_tac = self._build_g(tac_t, tac_0)
+        if g is None:
+            has_tac = torch.zeros(vl_ctx.shape[0], dtype=torch.bool, device=vl_ctx.device)
         g_f = g.to(torch.float32) if g is not None else None
         z = self.tactile_predictor(
             vl_ctx.to(torch.float32), g_f, g_mask=g_mask, vl_ctx_mask=prefix_pad_masks
         )   # (B, n_latent, llm_dim)
         return z, g, has_tac
 
-    def _vl_dropout_keep(self, batch_size: int, device) -> torch.Tensor | None:
-        """Per-sample keep mask for VL-dropout. True => the sample KEEPS suffix→prefix attention;
-        False => its suffix (action + z tokens) is cut off from all prefix key/value states.
+    def _vl_dropout_keep(
+        self, batch_size: int, device, has_tac: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Per-sample keep mask for VL-dropout. True => sample KEEPS suffix->prefix attention.
 
-        Returns None (no-op) unless TRAINING and vl_dropout_prob>0 — so eval/serve never drops.
-        CONSUMES the model RNG (torch.rand on device): for a bitwise-reproducible run set
-        vl_dropout_prob=0. Only the attention mask is touched by the caller; position ids and z's
-        own computation are untouched (z still sees the full vl_ctx — architecture C conditioning).
+        Rows with ``has_tac == False`` NEVER undergo VL dropout, preventing the trainer from
+        starving a no-tactile sample of both VLM and tactile conditioning.
         """
-        # Phase-A curriculum override (train_pytorch sets _vl_dropout_override per step):
-        # 1.0 during phase A (ALL samples cut from prefix — task info reaches the expert only
-        # through z, maximal z↔expert alignment pressure), ramped back to the config value
-        # after the phase boundary, None = no override (config value, default behavior).
         ovr = getattr(self, "_vl_dropout_override", None)
         p = float(ovr) if ovr is not None else float(getattr(self.config, "vl_dropout_prob", 0.0))
         if not self.training or p <= 0.0:
             return None
-        return torch.rand(batch_size, device=device) >= p   # keep w.p. (1 - p), per sample
+        keep = torch.rand(batch_size, device=device) >= p
+        if has_tac is not None:
+            keep = keep | (~has_tac.to(device=device, dtype=torch.bool))
+        return keep
 
     # ------------------------------------------------------------------
     # forward (gated)
@@ -602,7 +818,7 @@ class N0VTLAPolicy(PI0Pytorch):
 
     def _forward_predictor(self, observation, actions, noise=None, time=None):
         """Three-phase predictor forward (v0 unsupervised). Returns unreduced action MSE (B,H,D);
-        the trainer reduces via ``.mean()``. The Predictor is trained PURELY by the action gradient
+        the trainer applies the canonical action mask when using Sparsh. The Predictor is trained PURELY by the action gradient
         flowing back through z (no z*, no predictor loss). Mirrors the reference implementation
         minus the predictor-loss / future-target machinery.
         """
@@ -668,7 +884,7 @@ class N0VTLAPolicy(PI0Pytorch):
             # VL-dropout: zero the whole prefix column-block for dropped rows so their suffix
             # (z + action tokens) attends NO prefix KV. `& keep` yields a fresh contiguous mask
             # (prefix_pad_2d is an expand view). suffix_att_2d (suffix→suffix) is untouched.
-            vl_keep = self._vl_dropout_keep(bsz, prefix_pad_masks.device)
+            vl_keep = self._vl_dropout_keep(bsz, prefix_pad_masks.device, has_tac=_has_tac)
             if vl_keep is not None:
                 prefix_pad_2d = prefix_pad_2d & vl_keep[:, None, None]
             suffix_att_2d = make_att_2d_masks(suffix_pad, suffix_att)
@@ -692,7 +908,7 @@ class N0VTLAPolicy(PI0Pytorch):
             # masked). full_att_2d is fresh from make_att_2d_masks so the in-place edit is safe.
             bsz = pad_masks.shape[0]
             prefix_len = prefix_pad_masks.shape[1]
-            vl_keep = self._vl_dropout_keep(bsz, pad_masks.device)
+            vl_keep = self._vl_dropout_keep(bsz, pad_masks.device, has_tac=_has_tac)
             if vl_keep is not None:
                 full_att_2d[~vl_keep, prefix_len:, :prefix_len] = False
             position_ids = torch.cumsum(pad_masks, dim=1) - 1
@@ -710,7 +926,8 @@ class N0VTLAPolicy(PI0Pytorch):
         v_t = self.action_out_proj(suffix_out)
 
         action_mse = F.mse_loss(u_t, v_t, reduction="none")          # (B, H, D)  — base convention
-        self._last_loss_parts = {"act": float(action_mse.mean().detach())}
+        if getattr(observation, "action_loss_mask", None) is None:
+            self._last_loss_parts = {"act": float(action_mse.mean().detach())}
         return action_mse
 
 

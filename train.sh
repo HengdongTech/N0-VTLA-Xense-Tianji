@@ -20,6 +20,8 @@ Environment variables:
   CHECK_ONLY=0
   VTLA_DATASET_PATH=/path/to/dataset
   VTLA_PRETRAINED_CHECKPOINT=/path/to/checkpoint
+  SPARSH_TEACHER_CKPT=models/sparsh/best_teacher_backbone.safetensors
+  SPARSH_PHASE=phase_a
 
 Examples:
   CHECK_ONLY=1 bash train.sh
@@ -53,8 +55,13 @@ export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export VTLA_ATTN_IMPL="${VTLA_ATTN_IMPL:-eager}"  # Match the attention implementation used during pretraining.
-export VTLA_PREFIX_CACHE="${VTLA_PREFIX_CACHE:-1}"
-export VTLA_PREDICTOR_LR_SCALE="${VTLA_PREDICTOR_LR_SCALE:-0.1}"
+if [[ "$CONFIG_NAME" == *sparsh* ]]; then
+  export VTLA_PREFIX_CACHE="${VTLA_PREFIX_CACHE:-0}"
+  export VTLA_PREDICTOR_LR_SCALE="${VTLA_PREDICTOR_LR_SCALE:-1.0}"
+else
+  export VTLA_PREFIX_CACHE="${VTLA_PREFIX_CACHE:-1}"
+  export VTLA_PREDICTOR_LR_SCALE="${VTLA_PREDICTOR_LR_SCALE:-0.1}"
+fi
 
 mkdir -p logs
 LOG_FILE="logs/${EXP_NAME}.log"
@@ -71,7 +78,8 @@ echo "VTLA_PREFIX_CACHE=$VTLA_PREFIX_CACHE"
 echo "VTLA_PREDICTOR_LR_SCALE=$VTLA_PREDICTOR_LR_SCALE"
 echo "LOG_FILE=$REPO_ROOT/$LOG_FILE"
 
-"$PYTHON_BIN" - "$CONFIG_NAME" "$NPROC_PER_NODE" <<'PY'
+"$PYTHON_BIN" - "$CONFIG_NAME" "$NPROC_PER_NODE" "${EXTRA_TRAIN_ARGS[@]}" <<'PY'
+import os
 import pathlib
 import sys
 
@@ -93,18 +101,26 @@ if visible_gpus < required_gpus:
 checkpoint = pathlib.Path(cfg.pytorch_weight_path or "") / "model.safetensors"
 dataset = pathlib.Path(cfg.data.repo_id)
 norm = pathlib.Path(cfg.assets_base_dir) / cfg.name / cfg.data.assets.asset_id / "norm_stats.json"
-for label, path in (("pretrained checkpoint", checkpoint), ("dataset", dataset), ("norm stats", norm)):
+required = [("dataset", dataset), ("norm stats", norm)]
+if "--resume" not in sys.argv[3:]:
+    required.append(("pretrained checkpoint", checkpoint))
+    if getattr(cfg.model, "tactile_encoder_type", None) == "sparsh_vitb16" and os.getenv("SPARSH_PHASE", "").lower() == "phase_b":
+        required.append(("Phase A metadata", checkpoint.with_name("sparsh_metadata.json")))
+for label, path in required:
     if not path.exists():
         raise SystemExit(f"missing {label}: {path}")
 
-AutoConfig.from_pretrained("facebook/dinov2-base", local_files_only=True)
-
-print(f"environment OK: torch={torch.__version__}, GPUs={visible_gpus}")
-print(f"config OK: {cfg.name}")
-print(f"checkpoint OK: {checkpoint}")
-print(f"dataset OK: {dataset}")
-print(f"norm OK: {norm}")
-print("DINOv2 cache OK")
+if getattr(getattr(cfg, "model", None), "tactile_encoder_type", "dinov2") == "sparsh_vitb16":
+    sparsh_ckpt = pathlib.Path(getattr(cfg.model, "tactile_sparsh_ckpt", "") or "")
+    if not sparsh_ckpt.is_file():
+        raise SystemExit(f"missing Sparsh Teacher checkpoint: {sparsh_ckpt}")
+    from n0vtla.models_pytorch.sparsh_preprocess import compute_file_sha256
+    if compute_file_sha256(sparsh_ckpt) != cfg.model.tactile_sparsh_sha256:
+        raise SystemExit(f"Teacher SHA256 mismatch: {sparsh_ckpt}")
+    print(f"Sparsh Teacher checkpoint OK: {sparsh_ckpt}")
+else:
+    AutoConfig.from_pretrained("facebook/dinov2-base", local_files_only=True)
+    print("DINOv2 cache OK")
 PY
 
 if [[ "$CHECK_ONLY" == "1" ]]; then

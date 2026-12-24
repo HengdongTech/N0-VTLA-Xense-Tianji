@@ -22,12 +22,11 @@ tokens at 224 input vs DINOv2's 16x16=256; `adaptive_avg_pool2d(grid, 3)` handle
 """
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel
 
 
 @runtime_checkable
@@ -68,6 +67,8 @@ class FrozenDINOv2TactileEncoder(nn.Module):
 
     def __init__(self, llm_dim: int, pool_grid: int = 3):
         super().__init__()
+        from transformers import AutoModel
+
         self.pool_grid = pool_grid
         self.backbone = AutoModel.from_pretrained(self.BACKBONE_NAME)
         for p in self.backbone.parameters():
@@ -158,6 +159,243 @@ class FrozenDINOv2TactileEncoder(nn.Module):
 
     def forward(self, imgs: torch.Tensor) -> torch.Tensor:
         return self.tactile_proj(self.encode_backbone(imgs))
+
+    def __call__(self, imgs: torch.Tensor) -> torch.Tensor:
+        return self.forward(imgs)
+
+
+SparshPoolingMode = Literal[
+    "register_only",
+    "register_plus_3x3",
+    "register_plus_4x3",
+    "full_patch",
+]
+SparshProjType = Literal["linear", "mlp"]
+
+
+def resolve_sparsh_pool_grid(
+    pool_grid: int | tuple[int, int] = 3,
+    pooling_mode: SparshPoolingMode | None = None,
+) -> tuple[SparshPoolingMode, tuple[int, int]]:
+    """Normalize pooling mode and 2D pool_grid specification."""
+    if pooling_mode is not None:
+        if pooling_mode == "register_only":
+            return "register_only", (0, 0)
+        if pooling_mode == "register_plus_3x3":
+            return "register_plus_3x3", (3, 3)
+        if pooling_mode == "register_plus_4x3":
+            return "register_plus_4x3", (4, 3)
+        if pooling_mode == "full_patch":
+            return "full_patch", (20, 15)
+        raise ValueError(f"Unsupported pooling_mode={pooling_mode!r}")
+
+    if isinstance(pool_grid, int):
+        if pool_grid <= 0:
+            return "register_only", (0, 0)
+        if pool_grid == 3:
+            return "register_plus_3x3", (3, 3)
+        if pool_grid == 15 or pool_grid == 20:
+            return "register_plus_4x3", (pool_grid, pool_grid)
+        return "register_plus_3x3", (pool_grid, pool_grid)
+    if isinstance(pool_grid, (tuple, list)) and len(pool_grid) == 2:
+        ph, pw = int(pool_grid[0]), int(pool_grid[1])
+        if ph <= 0 or pw <= 0:
+            return "register_only", (0, 0)
+        if (ph, pw) == (3, 3):
+            return "register_plus_3x3", (3, 3)
+        if (ph, pw) == (4, 3):
+            return "register_plus_4x3", (4, 3)
+        if (ph, pw) == (20, 15):
+            return "full_patch", (20, 15)
+        return "register_plus_4x3", (ph, pw)
+    raise ValueError(f"Unsupported pool_grid={pool_grid!r}")
+
+
+class FrozenSparshViTTactileEncoder(nn.Module):
+    """Sparsh-Xense ViT-B/16 tactile encoder with configurable pooling & projection.
+
+    Backbone: 6-channel Sparsh ViT-B/16 (320x240, patch 16 -> 20x15 spatial grid,
+    1 register token, sinusoidal pos_embed, frozen).
+    Inputs to ``encode_backbone`` / ``forward`` MUST be strict 6-channel background-diff
+    pairs ``[curr_bgdiff, prev_bgdiff]`` in float32 ``[0, 1]`` with shape ``(B, 6, 320, 240)``.
+    Use ``sparsh_preprocess.build_sparsh_pair(..., encoding=...)`` for raw camera frames.
+    """
+
+    BACKBONE_DIM = 768
+    IMG_SIZE = (320, 240)
+    PATCH_SIZE = 16
+    GRID_H = 20
+    GRID_W = 15
+    IN_CHANS = 6
+    N_TOKENS = 10
+
+    def __init__(
+        self,
+        llm_dim: int,
+        ckpt_path: str | None = None,
+        pool_grid: int | tuple[int, int] = 3,
+        pooling_mode: SparshPoolingMode | None = None,
+        proj_type: SparshProjType = "linear",
+        use_input_layernorm: bool = True,
+        proj_hidden_dim: int = 1024,
+        backbone_layer_index: int | None = None,
+        allow_random_backbone: bool = False,
+        expected_sha256: str | None = None,
+    ) -> None:
+        super().__init__()
+        from n0vtla.models_pytorch.sparsh_vit import build_sparsh_vit_base
+
+        resolved_mode, grid_hw = resolve_sparsh_pool_grid(pool_grid=pool_grid, pooling_mode=pooling_mode)
+        self.pooling_mode: SparshPoolingMode = resolved_mode
+        self.pool_grid_hw: tuple[int, int] = grid_hw
+        self.pool_grid = grid_hw[0] if grid_hw[0] == grid_hw[1] else grid_hw
+        self.proj_type: SparshProjType = proj_type
+        self.use_input_layernorm = bool(use_input_layernorm)
+        self.backbone_layer_index = backbone_layer_index
+
+        if proj_type not in ("linear", "mlp"):
+            raise ValueError(f"Unsupported proj_type={proj_type!r}; expected 'linear' or 'mlp'")
+
+        self.backbone = build_sparsh_vit_base(
+            ckpt_path=ckpt_path,
+            strict=True,
+            allow_random_backbone=allow_random_backbone,
+            expected_sha256=expected_sha256,
+        )
+        for p in self.backbone.parameters():
+            p.requires_grad = False
+        self.backbone.eval()
+
+        self.tactile_norm: nn.Module = (
+            nn.LayerNorm(self.BACKBONE_DIM) if self.use_input_layernorm else nn.Identity()
+        )
+        if proj_type == "linear":
+            self.tactile_proj: nn.Module = nn.Linear(self.BACKBONE_DIM, llm_dim)
+        else:
+            self.tactile_proj = nn.Sequential(
+                nn.Linear(self.BACKBONE_DIM, int(proj_hidden_dim)),
+                nn.GELU(),
+                nn.Linear(int(proj_hidden_dim), llm_dim),
+            )
+        self.out_dim = llm_dim
+
+    @property
+    def n_tokens(self) -> int:
+        if self.pooling_mode == "register_only":
+            return 1
+        if self.pooling_mode == "full_patch":
+            return 1 + self.GRID_H * self.GRID_W
+        return 1 + self.pool_grid_hw[0] * self.pool_grid_hw[1]
+
+    def train(self, mode: bool = True) -> "FrozenSparshViTTactileEncoder":
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    @classmethod
+    def build_sparsh_pair(
+        cls,
+        tac_t: torch.Tensor,
+        tac_0: torch.Tensor,
+        tac_prev: torch.Tensor | None = None,
+        *,
+        encoding: Literal["uint8_rgb_0_255", "float_rgb_0_1", "openpi_rgb_minus1_1"],
+        curr_valid: torch.Tensor | None = None,
+        prev_valid: torch.Tensor | None = None,
+        bg_valid: torch.Tensor | None = None,
+        allow_missing_prev_fallback: bool = True,
+        strict_validation: bool | None = None,
+    ) -> torch.Tensor:
+        """Build 6-channel ``[curr_bgdiff, prev_bgdiff]`` tensor using explicit input encoding."""
+        from n0vtla.models_pytorch.sparsh_preprocess import build_sparsh_pair as _build_pair
+
+        pair_6ch, _mask, _stats = _build_pair(
+            tac_t,
+            tac_prev,
+            tac_0,
+            encoding=encoding,
+            layout="bchw",
+            curr_valid=curr_valid,
+            prev_valid=prev_valid,
+            bg_valid=bg_valid,
+            allow_missing_prev_fallback=allow_missing_prev_fallback,
+            target_hw=cls.IMG_SIZE,
+            strict_validation=strict_validation,
+        )
+        return pair_6ch
+
+    def _pool_spatial(self, spatial_tokens: torch.Tensor) -> torch.Tensor:
+        """Reshape (B, 300, D) patch tokens to (B, D, 20, 15) and pool according to pooling_mode."""
+        if self.pooling_mode == "register_only":
+            return spatial_tokens[:, :0, :]
+        if self.pooling_mode == "full_patch":
+            return spatial_tokens
+        B, S, D = spatial_tokens.shape
+        expected = self.GRID_H * self.GRID_W
+        if S != expected:
+            raise ValueError(
+                f"Unexpected spatial token count S={S} (expected {expected} for 20x15 grid)"
+            )
+        grid = spatial_tokens.transpose(1, 2).reshape(B, D, self.GRID_H, self.GRID_W)
+        pooled = F.adaptive_avg_pool2d(grid, self.pool_grid_hw)
+        return pooled.flatten(2).transpose(1, 2)
+
+    def encode_backbone(self, imgs: torch.Tensor) -> torch.Tensor:
+        """Frozen Sparsh ViT-B/16 -> (B, n_tokens, 768) BEFORE norm/proj.
+
+        Refuses silent 3ch->6ch duplication and silent geometry resizing.
+        """
+        if imgs.ndim != 4:
+            raise ValueError(f"Expected 4D BCHW tensor, got shape {tuple(imgs.shape)}")
+        if imgs.shape[1] != self.IN_CHANS:
+            raise ValueError(
+                f"FrozenSparshViTTactileEncoder requires pre-built {self.IN_CHANS}-channel bgdiff "
+                f"tensor [curr_bgdiff, prev_bgdiff], got {imgs.shape[1]} channels. "
+                "Silent 3ch->6ch duplication is forbidden."
+            )
+        if tuple(imgs.shape[-2:]) != self.IMG_SIZE:
+            raise ValueError(
+                f"FrozenSparshViTTactileEncoder requires exact {self.IMG_SIZE} spatial size, "
+                f"got {tuple(imgs.shape[-2:])}. Silent interpolation/stretching is forbidden."
+            )
+        if not torch.is_floating_point(imgs):
+            raise ValueError(
+                f"encode_backbone requires floating-point [0, 1] 6ch pairs, got dtype={imgs.dtype}."
+            )
+        imgs_f = imgs.float()
+        if imgs_f.device.type == "cpu" and imgs_f.numel() > 0:
+            if not bool(torch.isfinite(imgs_f).all()):
+                raise ValueError("Non-finite values (NaN/Inf) passed to encode_backbone.")
+            vmin, vmax = float(imgs_f.min()), float(imgs_f.max())
+            if vmin < -1e-3 or vmax > 1.0 + 1e-3:
+                raise ValueError(
+                    f"encode_backbone 6ch input out of [0, 1] range: min={vmin:.6g}, max={vmax:.6g}"
+                )
+
+        with torch.no_grad():
+            if self.backbone_layer_index is not None:
+                feats = self.backbone.forward_intermediate_layers(
+                    imgs_f, (int(self.backbone_layer_index),)
+                )[int(self.backbone_layer_index)]
+            else:
+                feats = self.backbone.forward_features(imgs_f)
+        reg = feats["x_norm_regtokens"]
+        if self.pooling_mode == "register_only":
+            return reg
+        pooled = self._pool_spatial(feats["x_norm_patchtokens"])
+        return torch.cat([reg, pooled], dim=1)
+
+    def project(self, backbone_tokens: torch.Tensor) -> torch.Tensor:
+        normed = self.tactile_norm(backbone_tokens)
+        return self.tactile_proj(normed.to(self._proj_dtype()))
+
+    def _proj_dtype(self) -> torch.dtype:
+        for p in self.tactile_proj.parameters():
+            return p.dtype
+        return torch.float32
+
+    def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+        return self.project(self.encode_backbone(imgs))
 
     def __call__(self, imgs: torch.Tensor) -> torch.Tensor:
         return self.forward(imgs)

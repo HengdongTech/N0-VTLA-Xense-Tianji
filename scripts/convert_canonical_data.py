@@ -246,18 +246,18 @@ def _resolve_video_path(episode_dir: Path, video_key_aliases: dict[str, tuple[st
     return None
 
 
-def _video_feature() -> dict[str, Any]:
+def _video_feature(*, height: int = 224, width: int = 224, fps: float = DATASET_FPS) -> dict[str, Any]:
     return {
         "dtype": "video",
-        "shape": [224, 224, 3],
+        "shape": [int(height), int(width), 3],
         "names": ["height", "width", "channels"],
         "info": {
-            "video.height": 224,
-            "video.width": 224,
+            "video.height": int(height),
+            "video.width": int(width),
             "video.codec": "h264",
             "video.pix_fmt": "yuv420p",
             "video.is_depth_map": False,
-            "video.fps": int(DATASET_FPS),
+            "video.fps": float(fps),
             "video.channels": 3,
             "has_audio": False,
         },
@@ -272,6 +272,9 @@ def _build_info_json(
     data_size_bytes: int,
     video_size_bytes: int,
     video_keys: tuple[str, ...],
+    fps: float = DATASET_FPS,
+    rgb_hw: tuple[int, int] = (224, 224),
+    tactile_hw: tuple[int, int] = (224, 224),
 ) -> dict[str, Any]:
     features: dict[str, Any] = {
         "observation.state": {"dtype": "float32", "shape": [32], "names": None},
@@ -284,7 +287,8 @@ def _build_info_json(
         "task_index": {"dtype": "int64", "shape": [1], "names": None},
     }
     for key in video_keys:
-        features[key] = _video_feature()
+        vh, vw = tactile_hw if key.endswith("_tactile") else rgb_hw
+        features[key] = _video_feature(height=vh, width=vw, fps=fps)
 
     return {
         "codebase_version": "v2.1",
@@ -295,7 +299,7 @@ def _build_info_json(
         "chunks_size": CHUNK_SIZE,
         "data_files_size_in_mb": math.ceil(data_size_bytes / (1024 * 1024)),
         "video_files_size_in_mb": math.ceil(video_size_bytes / (1024 * 1024)),
-        "fps": DATASET_FPS,
+        "fps": float(fps),
         "splits": {"train": f"0:{total_episodes}"},
         "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
         "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
@@ -440,9 +444,17 @@ def main() -> None:
         ),
     )
     parser.add_argument("--eef-action-gripper-scale", type=float, default=None, help="Flexiv only: scale gripper action.")
+    parser.add_argument("--fps", type=float, default=DATASET_FPS, help="Dataset sampling frequency (Hz) when raw CSV lacks timestamps.")
+    parser.add_argument("--rgb-height", type=int, default=224, help="RGB video metadata height.")
+    parser.add_argument("--rgb-width", type=int, default=224, help="RGB video metadata width.")
+    parser.add_argument("--tactile-height", type=int, default=224, help="Tactile video metadata height (e.g. 320 or 240/480 raw).")
+    parser.add_argument("--tactile-width", type=int, default=224, help="Tactile video metadata width (e.g. 240 or 640).")
+    parser.add_argument("--prev-delta-s", type=float, default=0.1, help="Physical tactile history window (seconds) recorded in metadata.")
     parser.add_argument("--exclude-episodes-file", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true", help="Replace a non-empty output directory.")
     args = parser.parse_args()
+    if args.fps <= 0:
+        parser.error("--fps must be positive")
 
     if args.robot != "aloha" and args.aloha_action_space != "eef":
         parser.error("--aloha-action-space is only supported for --robot aloha")
@@ -513,7 +525,11 @@ def main() -> None:
         episode_index = len(kept)
         episode_chunk = episode_index // CHUNK_SIZE
         frame_index = np.arange(length, dtype=np.int64)
-        timestamp = (frame_index.astype(np.float32) / np.float32(DATASET_FPS)).astype(np.float32, copy=False)
+        if state_rows and "timestamp" in state_rows[0]:
+            ts_vals = np.array([float(r["timestamp"]) for r in state_rows], dtype=np.float64)
+            timestamp = (ts_vals - ts_vals[0]).astype(np.float32)
+        else:
+            timestamp = (frame_index.astype(np.float32) / np.float32(args.fps)).astype(np.float32, copy=False)
         dataset_index = np.arange(current_global_index, current_global_index + length, dtype=np.int64)
 
         state_raw = _array_from_cols(state_rows, profile["state_cols"])
@@ -640,13 +656,20 @@ def main() -> None:
         data_size_bytes=data_size_bytes,
         video_size_bytes=video_size_bytes,
         video_keys=video_keys,
+        fps=float(args.fps),
+        rgb_hw=(int(args.rgb_height), int(args.rgb_width)),
+        tactile_hw=(int(args.tactile_height), int(args.tactile_width)),
     )
     (args.output_dir / "meta" / "info.json").write_text(json.dumps(info_payload, ensure_ascii=False, indent=2) + "\n")
 
     root_metadata = {
         "metadata_version": 1,
         "robot_type": profile["robot_type"],
-        "fps": DATASET_FPS,
+        "fps": float(args.fps),
+        "rgb_hw": [int(args.rgb_height), int(args.rgb_width)],
+        "tactile_hw": [int(args.tactile_height), int(args.tactile_width)],
+        "prev_delta_s": float(args.prev_delta_s),
+        "action_horizon_control_s_at_50": 50.0 / float(args.fps),
         "canonical_schema": True,
         "state_source_key": profile["state_csv"],
         "action_source_key": profile["state_csv"] if args.eef_action_from_state_shift_frames is not None else profile["action_csv"],

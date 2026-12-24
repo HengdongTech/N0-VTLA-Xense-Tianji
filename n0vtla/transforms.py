@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import re
-from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import flax.traverse_util as traverse_util
 import jax
@@ -343,9 +343,71 @@ class Unnormalize(DataTransformFn):
 class ResizeImages(DataTransformFn):
     height: int
     width: int
+    tactile_size: tuple[int, int] | None = None
+    tactile_key_substrings: tuple[str, ...] = ("_tactile",)
+    tactile_precompute_bgdiff: bool = False
+    allow_missing_prev_fallback: bool = True
 
     def __call__(self, data: DataDict) -> DataDict:
-        data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        resized: dict[str, Any] = {}
+        images = data["image"]
+        masks = data.get("image_mask")
+
+        if self.tactile_size is not None and self.tactile_precompute_bgdiff:
+            # Data-side 6-channel Sparsh contract: raw -> float -> signed bgdiff -> rotate/crop/resize -> 6ch [0,1].
+            if masks is None:
+                raise ValueError("Sparsh preprocessing requires current and baseline validity masks")
+            th, tw = self.tactile_size
+            tactile_bases = sorted(
+                k
+                for k in images
+                if isinstance(k, str)
+                and any(sub in k for sub in self.tactile_key_substrings)
+                and "." not in k
+            )
+            consumed: set[str] = set()
+            for base_k in tactile_bases:
+                bk = f"{base_k}.baseline"
+                pk = f"{base_k}.prev"
+                fk = f"{base_k}.future"
+                consumed.update(x for x in (base_k, bk, pk, fk) if x in images)
+                c_valid = bool(masks.get(base_k, True)) if masks is not None else True
+                b_valid = bool(masks.get(bk, False)) if masks is not None else (bk in images)
+                p_valid = bool(masks.get(pk, False)) if masks is not None else (pk in images)
+                view_valid = bool(c_valid and b_valid and bk in images)
+                s6_key = f"{base_k}.sparsh6"
+                if view_valid:
+                    prev_arr = images[pk] if (pk in images and p_valid) else None
+                    resized[s6_key] = image_tools.preprocess_tactile_bgdiff_official_43(
+                        images[base_k],
+                        prev_arr,
+                        images[bk],
+                        height=th,
+                        width=tw,
+                        allow_missing_prev_fallback=self.allow_missing_prev_fallback,
+                    )
+                    if masks is not None:
+                        masks[s6_key] = np.bool_(True)
+                        masks[f"{base_k}.sparsh6_prev"] = np.bool_(prev_arr is not None)
+                else:
+                    resized[s6_key] = np.full((th, tw, 6), 0.5, dtype=np.float32)
+                    if masks is not None:
+                        masks[s6_key] = np.bool_(False)
+                        masks[f"{base_k}.sparsh6_prev"] = np.bool_(False)
+            for k, v in images.items():
+                if k in consumed:
+                    continue
+                resized[k] = image_tools.resize_with_pad(v, self.height, self.width)
+            if masks is not None:
+                for ck in consumed:
+                    masks.pop(ck, None)
+        else:
+            for k, v in images.items():
+                if self.tactile_size is not None and any(sub in k for sub in self.tactile_key_substrings):
+                    resized[k] = image_tools.resize_tactile_official_43(v, self.tactile_size[0], self.tactile_size[1])
+                else:
+                    resized[k] = image_tools.resize_with_pad(v, self.height, self.width)
+        data["image"] = resized
         if "expert_image" in data:
             data["expert_image"] = {
                 k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["expert_image"].items()

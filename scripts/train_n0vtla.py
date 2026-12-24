@@ -20,21 +20,6 @@ from n0vtla.models_pytorch.n0vtla_policy import N0VTLAPolicy
 # ``train_pytorch.main`` picks it up at ``n0vtla.models_pytorch.pi0_pytorch.PI0Pytorch(cfg)``.
 _pp.PI0Pytorch = N0VTLAPolicy  # type: ignore[misc]
 
-# Patch 2: the pretrained base-checkpoint load in train_pytorch.py already uses strict=False, so
-# the additive predictor keys (tactile_encoder.*, tactile_predictor.*, z_proj.*, DINOv2 buffers) are
-# tolerated. Force strict=False on ALL safetensors.load_model calls anyway (e.g. resume) so a
-# predictor checkpoint's extra keys are never fatal on the base symbol.
-import safetensors.torch as _st  # noqa: E402
-
-_original_load_model = _st.load_model
-
-
-def _tolerant_load_model(model, filename, strict=False, device=None):  # type: ignore[no-untyped-def]
-    return _original_load_model(model, filename, strict=False, device=device)
-
-
-_st.load_model = _tolerant_load_model  # type: ignore[assignment]
-
 from scripts.train_pytorch import main  # noqa: E402
 
 if __name__ == "__main__":
