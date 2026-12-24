@@ -25,8 +25,6 @@ below preserve the expected tactile input semantics without affecting the tactil
 from __future__ import annotations
 
 import dataclasses
-import json
-from collections.abc import Mapping
 
 import numpy as np
 
@@ -70,7 +68,9 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
         first = None
         for k in cs.IMAGE_KEYS:
             if k in data:
-                first = _parse_image(data[k])
+                # A tactile-only sample may start with a [T,C,H,W] or [T,H,W,C] stack.
+                source = np.asarray(data[k])
+                first = _parse_image(source[0] if k in cs.TACTILE_KEYS and source.ndim == 4 else source)
                 break
         if first is None:
             raise ValueError("CanonicalTactileInputs: no canonical image key present in sample")
@@ -189,15 +189,37 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
             out["actions"] = np.asarray(action, dtype=np.float32)
         if "action_mask" in data:
             out["action_mask"] = np.asarray(data["action_mask"], dtype=bool)
+        if self.has_prev and action is not None:
+            if "action_mask" not in data or "action_is_pad" not in data:
+                raise ValueError("Sparsh training requires action_mask and action_is_pad")
+            actions = out["actions"]
+            dims = out["action_mask"]
+            pad = np.asarray(data["action_is_pad"], dtype=bool)
+            if actions.ndim != 2 or dims.shape != actions.shape[1:] or pad.shape != actions.shape[:1]:
+                raise ValueError(f"Incompatible actions {actions.shape}, action_mask {dims.shape}, action_is_pad {pad.shape}")
+            valid = ~pad[:, None] & dims[None, :]
+            if not valid.any():
+                raise ValueError("Sparsh sample has no valid action targets")
+            out["action_loss_mask"] = valid
         if "norm_group_id" in data:
             # Per-repo routing key injected by the data loader (repo_group_ids); consumed and
             # popped by GroupedNormalize after ChunkDeltaToCurrentState.
             out["norm_group_id"] = data["norm_group_id"]
         if "observation.state_mask" in data:
             out["state_mask"] = np.asarray(data["observation.state_mask"], dtype=bool)
-        if "prompt" in data:
-            p = data["prompt"]
-            out["prompt"] = p.decode("utf-8") if isinstance(p, bytes) else p
+        for field in (("prompt", "task") if self.has_prev else ("prompt",)):
+            p = data.get(field)
+            if p is None:
+                continue
+            if isinstance(p, np.ndarray) and p.ndim == 0:
+                p = p.item()
+            if isinstance(p, (bytes, bytearray)):
+                p = p.decode("utf-8")
+            if not isinstance(p, str):
+                raise TypeError(f"{field} must contain task text")
+            if p.strip() or not self.has_prev:
+                out["prompt"] = p
+                break
         return out
 
 

@@ -11,8 +11,9 @@ of them:
   * ``sim_single_arm_tactile``    UniVTAC single-arm, joint  (FlexivTactileInputs)
   * ``sim_dual_arm_tactile``      NeoSim dual-arm, joint     (FlexivTactileInputs)
 
-For Sparsh send reset, then timestamped observe_tactile frames during action chunks and
-a timestamped current frame with predict. Canonical view names map by sensor ID.
+For Sparsh send reset, then one no-contact packet (observe_tactile or predict) with
+all usable sensors. Only this packet calibrates views. Keep sending timestamped
+observe_tactile frames during action chunks and current frames with predict.
 
 Why the data dict is built here (not via a repack transform)
 ------------------------------------------------------------
@@ -214,6 +215,7 @@ class VtlaZmqServer:
             raise ValueError("Sparsh requires native sensor frames. Disable VTLA_SERVE_SQUASH.")
         self._session_id = str(uuid.uuid4())
         self._episode_counter = 0
+        self._calibrated_views: set[str] | None = None
         self._frame_counter = 0
         self._ring_buffer = TactileRingBuffer(prev_delta_s=self._prev_delta_s, max_dt_error_s=0.04)
         self._ring_buffer.reset(session_id=self._session_id, episode_id=self._episode_counter)
@@ -222,6 +224,7 @@ class VtlaZmqServer:
     def _reset(self) -> dict:
         """Start a new episode: drop the tactile baseline and reset ring buffer."""
         self._episode_counter += 1
+        self._calibrated_views = None
         self._frame_counter = 0
         self._ring_buffer.reset(session_id=self._session_id, episode_id=self._episode_counter)
         if self._tactile_enabled:
@@ -239,6 +242,9 @@ class VtlaZmqServer:
     def _record_tactile(self, msg: dict) -> dict[str, TactileFrameRecord]:
         frames = self._collect_current_tactile(msg)
         if not frames:
+            if self._has_prev and self._calibrated_views is None and msg.get("cmd", "predict") == "predict":
+                # A camera-only first prediction closes calibration too.
+                self._calibrated_views = set()
             return {}
         timestamp = msg.get("capture_timestamp", msg.get("timestamp"))
         if self._has_prev and timestamp is None:
@@ -248,9 +254,16 @@ class VtlaZmqServer:
         self._frame_counter = max(self._frame_counter + 1, frame_id + 1)
         records = {}
         for view, cur in frames.items():
+            if self._has_prev and self._calibrated_views is not None:
+                if view not in self._calibrated_views:
+                    continue
+                if cap_ts < self._ring_buffer.get_baseline(view).capture_timestamp:
+                    raise ValueError("Sparsh frame predates the episode baseline")
             rec = TactileFrameRecord(self._session_id, self._episode_counter, view, cap_ts, frame_id, cur)
             self._ring_buffer.push(rec)
             records[view] = rec
+        if self._has_prev and self._calibrated_views is None:
+            self._calibrated_views = set(records)
         return records
 
     # ------------------------------------------------------------- predict
@@ -312,6 +325,8 @@ class VtlaZmqServer:
                 else:
                     data.setdefault("tactile", {})[view] = np.stack([base, rec.image])
             ring_telemetry = self._ring_buffer.telemetry()
+            if self._has_prev:
+                ring_telemetry["uncalibrated_views"] = sorted(set(self._tactile_views) - self._calibrated_views)
 
         actions = np.asarray(self._policy.infer(data)["actions"], dtype=np.float32)
         actions = _pad_actions(actions, 32)
@@ -347,7 +362,7 @@ class VtlaZmqServer:
                     # Keep sampling during execution of a multi-step action chunk.
                     recorded = self._record_tactile(msg)
                     if not recorded:
-                        raise ValueError("observe_tactile requires a configured sensor")
+                        raise ValueError("observe_tactile requires a calibrated sensor. Reset with all no-contact views")
                     reply = {"status": "ok", "views": list(recorded)}
                 elif cmd == "predict":
                     reply = self._predict(msg)

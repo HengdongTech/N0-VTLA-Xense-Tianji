@@ -697,11 +697,15 @@ class N0VTLAPolicy(PI0Pytorch):
         device = a_embs.device
         z = z.to(a_embs.dtype)
         # (_forward_predictor training + _denoise_step_with_z sampling), so gating here covers both.
-        # At init 0 -> z is fully muted -> embs == the base-policy suffix (bitwise). dtype-aligned
-        # to z_w. Absent (gate off) -> no-op, byte-unchanged.
+        # Zero gate mutes token content, but the extra attention positions remain.
+        audit = self.training and getattr(self, "_audit_sparsh", False)
+        if audit:
+            self._z_proj_rms = z.detach().float().square().mean().sqrt().item()
         gate = getattr(self, "z_gate", None)
         if gate is not None:
             z = z * gate.to(z.dtype)
+        if audit:
+            self._gated_z_rms = z.detach().float().square().mean().sqrt().item()
         z_pad = torch.ones(B, M, dtype=a_pad.dtype, device=device)
         # z is a new attention block after the prefix: first token 1 (block start), rest 0.
         z_att = torch.zeros(B, M, dtype=a_att.dtype, device=device)
@@ -814,7 +818,7 @@ class N0VTLAPolicy(PI0Pytorch):
 
     def _forward_predictor(self, observation, actions, noise=None, time=None):
         """Three-phase predictor forward (v0 unsupervised). Returns unreduced action MSE (B,H,D);
-        the trainer reduces via ``.mean()``. The Predictor is trained PURELY by the action gradient
+        the trainer applies the canonical action mask when using Sparsh. The Predictor is trained PURELY by the action gradient
         flowing back through z (no z*, no predictor loss). Mirrors the reference implementation
         minus the predictor-loss / future-target machinery.
         """
@@ -922,7 +926,8 @@ class N0VTLAPolicy(PI0Pytorch):
         v_t = self.action_out_proj(suffix_out)
 
         action_mse = F.mse_loss(u_t, v_t, reduction="none")          # (B, H, D)  — base convention
-        self._last_loss_parts = {"act": float(action_mse.mean().detach())}
+        if getattr(observation, "action_loss_mask", None) is None:
+            self._last_loss_parts = {"act": float(action_mse.mean().detach())}
         return action_mse
 
 

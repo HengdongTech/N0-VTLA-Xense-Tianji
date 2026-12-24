@@ -167,11 +167,6 @@ class TactileRingBuffer:
 
         if record.sensor_id not in self._baselines:
             self._baselines[record.sensor_id] = buf[0]
-        elif (record.capture_timestamp, record.frame_id) < (
-            self._baselines[record.sensor_id].capture_timestamp,
-            self._baselines[record.sensor_id].frame_id,
-        ):
-            self._baselines[record.sensor_id] = record
         return True
 
     def get_baseline(self, sensor_id: str) -> TactileFrameRecord | None:
@@ -234,7 +229,7 @@ class TactileRingBuffer:
         # Tie-breaker: (abs error to target, capture_timestamp, frame_id) -> deterministic earlier frame.
         best = min(
             candidates,
-            key=lambda r: (abs(r.capture_timestamp - target_ts), r.capture_timestamp, r.frame_id),
+            key=lambda r: (round(abs(r.capture_timestamp - target_ts), 6), r.capture_timestamp, r.frame_id),
         )
         actual_dt = float(current_timestamp) - float(best.capture_timestamp)
         dt_err = abs(actual_dt - self.prev_delta_s)
@@ -254,7 +249,7 @@ class TactileRingBuffer:
             # Normal episode-start clamp to earliest frame (matches Teacher training convention).
             used_fallback = False
             fallback_reason = "episode_start_clamp"
-        elif dt_err > self.max_dt_error_s:
+        elif round(dt_err, 6) > self.max_dt_error_s:
             used_fallback = True
             fallback_reason = "dt_tolerance_exceeded"
             self._fallback_count += 1

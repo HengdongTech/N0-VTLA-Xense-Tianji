@@ -25,6 +25,7 @@ except ModuleNotFoundError:
     from lerobot.datasets.video_utils import decode_video_frames, get_safe_default_codec
 
 import n0vtla.models.model as _model
+from n0vtla.policies import canonical_schema as cs
 import n0vtla.training.config as _config
 from n0vtla.training.droid_rlds_dataset import DroidRldsDataset
 import n0vtla.transforms as _transforms
@@ -174,6 +175,7 @@ class LocalLeRobotV3Dataset(Dataset[dict]):
         root: str | pathlib.Path,
         *,
         delta_timestamps: dict[str, list[float]] | None = None,
+        sparsh_prev_s: float | None = None,
         tolerance_s: float = 1e-4,
         video_backend: str | None = None,
         include_videos: bool = True,
@@ -253,12 +255,14 @@ class LocalLeRobotV3Dataset(Dataset[dict]):
                 )
                 if np.issubdtype(values.dtype, np.floating):
                     values = values.astype(np.float32, copy=False)
-                self._columns[name] = torch.from_numpy(values)
+                self._columns[name] = torch.from_numpy(np.require(values, requirements=["W"]))
             self.num_frames = len(next(iter(self._columns.values())))
             if self.num_frames != int(self.info["total_frames"]):
                 raise ValueError(
                     f"Frame count mismatch for {self.root}: info has {self.info['total_frames']}, parquet has {self.num_frames}"
                 )
+        self.sparsh_prev_s = sparsh_prev_s
+        self._validated_time_episodes: set[int] = set()
         self.delta_indices = None
         if delta_timestamps is not None:
             self.delta_indices = {
@@ -312,7 +316,7 @@ class LocalLeRobotV3Dataset(Dataset[dict]):
             )
             if np.issubdtype(values.dtype, np.floating):
                 values = values.astype(np.float32, copy=False)
-            cols[name] = torch.from_numpy(values)
+            cols[name] = torch.from_numpy(np.require(values, requirements=["W"]))
         self._ep_cache[ep_idx] = cols
         if len(self._ep_cache) > self._ep_cache_max:
             self._ep_cache.popitem(last=False)
@@ -345,6 +349,34 @@ class LocalLeRobotV3Dataset(Dataset[dict]):
             )
             for key, delta_idx in self.delta_indices.items()
         }
+        if self.sparsh_prev_s is not None:
+            timestamps = (
+                self._episode_columns(ep_idx)["timestamp"] if self._lazy
+                else self._columns["timestamp"][ep_start:ep_end]
+            )
+            times = timestamps.numpy().reshape(-1)
+            if ep_idx not in self._validated_time_episodes:
+                if len(times) != ep_end - ep_start or not np.isfinite(times).all() or np.any(np.diff(times) < 0):
+                    raise ValueError(f"Invalid Sparsh timestamps in episode {ep_idx}")
+                self._validated_time_episodes.add(ep_idx)
+            local = idx - ep_start
+            now = float(times[local])
+            target = now - self.sparsh_prev_s
+            pos = int(times[:local + 1].searchsorted(target))
+            # Resolve sub-microsecond float noise as ties, earlier frame first, like serving.
+            prev = min(
+                (max(0, pos - 1), min(local, pos)),
+                key=lambda i: round(abs(float(times[i]) - target), 6),
+            )
+            dt = now - float(times[prev])
+            clamped = target < float(times[0])
+            dropped = not clamped and round(abs(dt - self.sparsh_prev_s), 6) > self.tolerance_s
+            for key in cs.TACTILE_KEYS:
+                if key in query_indices:
+                    query_indices[key][:3] = [ep_start, idx, ep_start + prev]
+                    padding[key + "_is_pad"][2] = clamped
+                    padding[key + "_prev_dropped"] = torch.tensor(dropped)
+            padding["tactile_prev_dt_s"] = torch.tensor(dt)
         return query_indices, padding
 
     def _query_data_columns(self, query_indices: dict[str, list[int]]) -> dict[str, torch.Tensor]:
@@ -889,10 +921,13 @@ def create_torch_dataset(
             action_horizon,
             include_videos=include_videos,
         )
+        sparsh = include_videos and getattr(model_config, "tactile_encoder_type", None) == "sparsh_vitb16"
+
         def _build_one_local(root):
             return LocalLeRobotV3Dataset(
                 root,
                 delta_timestamps=delta_timestamps,
+                sparsh_prev_s=model_config.prev_delta_s if sparsh else None,
                 tolerance_s=data_config.tolerance_s,
                 video_backend=video_backend,
                 include_videos=include_videos,
@@ -935,6 +970,8 @@ def create_torch_dataset(
             ]
         dataset = datasets_list[0] if len(datasets_list) == 1 else torch.utils.data.ConcatDataset(datasets_list)
     else:
+        if include_videos and getattr(model_config, "tactile_encoder_type", None) == "sparsh_vitb16":
+            logging.warning("External LeRobot controls history sampling. Use local canonical data for timestamp checks.")
         dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id or repo_ids[0])
         task_mapping = dataset_meta.tasks
         delta_timestamps = _build_delta_timestamps(

@@ -68,7 +68,21 @@ def check_inputs(cfg, data):
     pack = data.repack_transforms.inputs[0]
     canonical = data.data_transforms.inputs[0]
     resize = next(t for t in data.model_transforms.inputs if isinstance(t, transforms.ResizeImages))
+    raw.update(task=b"insert plug", action=np.zeros((50, 32), np.float32),
+               action_mask=np.arange(32) < 10, action_is_pad=np.arange(50) >= 7)
     sample = resize(canonical(pack(raw)))
+    assert sample["prompt"] == "insert plug"
+    assert canonical(pack({**raw, "prompt": "override"}))["prompt"] == "override"
+    assert canonical(pack({**raw, "prompt": " "}))["prompt"] == "insert plug"
+    expect_rejected(lambda: canonical(pack({**raw, "action_is_pad": np.ones(50)})), "no valid action")
+    mask = torch.tensor(sample["action_loss_mask"])[None]
+    assert mask.sum() == 70 and mask[:, :7, :10].all()
+    losses = torch.ones((1, 50, 32)).masked_fill(~mask, 1e6).requires_grad_()
+    mse = phases.masked_action_mse(losses, mask)
+    assert mse.item() == 1
+    mse.backward()
+    assert (losses.grad[~mask] == 0).all() and (losses.grad[mask] > 0).all()
+    print("PASS  explicit prompt > task and masked MSE/gradient (70/1600 valid)")
     s6 = key + ".sparsh6"
     x = sample["image"][s6]
     assert x.shape == (320, 240, 6) and x.dtype == np.float32
@@ -91,12 +105,22 @@ def check_inputs(cfg, data):
 
     server._predict(frame(bg, 0.0))
     server._record_tactile(frame(prev, 0.1))
-    server._predict(frame(cur, 0.2))
+    late = cfg.tactile_view_keys[1]
+    reply = server._predict({**frame(cur, 0.2), "observation/" + late: cur})
+    assert not served[-1]["image_mask"][late + ".sparsh6"]
+    assert late in reply["tactile_ring_telemetry"]["uncalibrated_views"]
+    assert server._ring_buffer.get_baseline(late) is None
+    expect_rejected(lambda: server._record_tactile(frame(cur, -0.1)), "predates")
     np.testing.assert_array_equal(served[-1]["image"][s6], x)
     expect_rejected(lambda: server._predict(frame(cur, 0.8)), "Missing prev tactile frame")
     server._reset()
-    server._predict(frame(cur, 0.0))
+    server._predict({**frame(cur, 0.0), "observation/" + late: bg})
+    assert served[-1]["image_mask"][late + ".sparsh6"]
     assert np.all(served[-1]["image"][s6] == 0.5)
+    server._reset()
+    server._predict({"observation/image": rgb})
+    server._predict(frame(cur, 0.1))
+    assert not served[-1]["image_mask"][s6]
     print("PASS  offline / serving pixels, 100 ms history, missing-frame rejection and reset")
 
     def batch(d):
@@ -105,11 +129,19 @@ def check_inputs(cfg, data):
     return model_api.Observation.from_dict({
         "image": batch(sample["image"]), "image_mask": batch(sample["image_mask"]),
         "state": torch.zeros(1, 32), "tokenized_prompt": torch.tensor([[1, 2, 0]]),
-        "tokenized_prompt_mask": torch.tensor([[True, True, False]]),
+        "tokenized_prompt_mask": torch.tensor([[True, True, False]]), "action_loss_mask": mask,
     })
 
 
 def main():
+    phase_a = phases.SparshPhaseConfig.phase_a_default()
+    phase_b = phases.SparshPhaseConfig.phase_b_default()
+    assert [phases.compute_vl_dropout_schedule(s, phase_a) for s in (0, 499, 500, 1250, 2000)] == [
+        0, 0, 0, 0.075, 0.15
+    ]
+    assert phase_a.aligning(499) and not phase_a.aligning(500)
+    assert not phase_b.aligning(0) and phases.compute_vl_dropout_schedule(0, phase_b) == 0.15
+    print("PASS  alignment, dropout schedule and Phase B boundary")
     torch.manual_seed(42)
     torch.set_num_threads(4)
     train = config.get_config("vtla_sparsh_tactile_posttrain")
@@ -119,6 +151,7 @@ def main():
     obs = check_inputs(cfg, data)
     model = small_policy(cfg)
     model.train()
+    model._audit_sparsh = True
     enc = model.tactile_encoder
     assert not enc.backbone.training and len(enc.backbone.state_dict()) == 174
     groups, _ = phases.build_sparsh_optimizer_param_groups(model, phases.SparshPhaseConfig.phase_a_default())
@@ -144,17 +177,21 @@ def main():
     actions = torch.randn_like(noise)
     for step in range(2):
         optim.zero_grad(set_to_none=True)
-        loss = model(obs, actions, noise=noise, time=torch.tensor([0.4])).mean()
+        losses = model(obs, actions.masked_fill(~obs.action_loss_mask, 0), noise=noise, time=torch.tensor([0.4]))
+        loss = phases.masked_action_mse(losses, obs.action_loss_mask).mean()
         loss.backward()
         assert all(p.grad is None for p in enc.backbone.parameters())
         grad, _ = phases.clip_trainable_grad_norm_(optim, max_norm=1.0)
         assert np.isfinite(grad) and model.z_gate.grad.abs().item() > 0
         proj = enc.tactile_proj.weight.grad.norm().item()
         pred = model.tactile_predictor.vl_query_adapter.weight.grad.norm().item()
+        audit = phases.audit_param_groups(model, optim)
+        assert audit["z_proj_rms"] > 0 and audit["prev_fallback_count"] == 0
         if step == 0:
-            assert proj == pred == 0
+            assert proj == pred == audit["gated_z_rms"] == 0
         else:
-            assert proj > 0 and pred > 0
+            assert proj > 0 and pred > 0 and audit["gated_z_rms"] > 0
+            assert min(audit["branch_grad_norms"].values()) > 0
         print(f"PASS  backward {step}: loss={loss.item():.6g}, gate={model.z_gate.item():.4g}, proj={proj:.4g}, predictor={pred:.4g}")
         if step == 0:
             optim.step()

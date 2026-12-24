@@ -585,6 +585,7 @@ def train_loop(config: _config.TrainConfig):
             vl_dropout_start=float(os.environ.get("SPARSH_VL_DROPOUT_START", str(default_cfg.vl_dropout_start))),
             vl_dropout_end=float(getattr(model_cfg, "vl_dropout_prob", default_cfg.vl_dropout_end)),
             phase_a_steps=int(os.environ.get("SPARSH_PHASE_A_STEPS", str(default_cfg.phase_a_steps))),
+            alignment_steps=int(os.environ.get("SPARSH_ALIGNMENT_STEPS", str(default_cfg.alignment_steps))),
         )
         # Apply requires_grad BEFORE DDP wrapping so static_graph buckets reflect frozen tensors accurately.
         freeze_counts = apply_sparsh_phase_freezing(model, sparsh_phase_cfg)
@@ -792,11 +793,19 @@ def train_loop(config: _config.TrainConfig):
 
             # Update LR: Sparsh per-group schedule vs legacy DINOv2 schedule.
             if sparsh_phase_cfg is not None:
-                from n0vtla.training.sparsh_phases import compute_vl_dropout_schedule
+                from n0vtla.training.sparsh_phases import compute_vl_dropout_schedule, masked_action_mse
 
+                valid = observation.action_loss_mask
+                if valid is None or valid.dtype != torch.bool or valid.shape != actions.shape:
+                    raise ValueError("Sparsh training requires a Boolean action_loss_mask matching actions")
+                # Invalid targets must not leak into valid outputs via attention on noisy actions.
+                actions = actions.masked_fill(~valid, 0)
+                aligning = sparsh_phase_cfg.aligning(global_step)
+                raw_model._audit_sparsh = is_main and global_step % config.log_interval == 0
                 lr_ratio = lr_schedule(global_step) / max(peak_lr, 1e-12)
                 for pg in optim.param_groups:
-                    pg["lr"] = float(pg["base_lr"]) * lr_ratio
+                    held = aligning and pg["name"] == "action_expert"
+                    pg["lr"] = 0.0 if held else float(pg["base_lr"]) * lr_ratio
                 raw_model._vl_dropout_override = compute_vl_dropout_schedule(global_step, sparsh_phase_cfg)
             else:
                 in_phase_a = phase_a_steps > 0 and global_step < phase_a_steps
@@ -831,6 +840,10 @@ def train_loop(config: _config.TrainConfig):
                 losses = torch.stack(losses)
             elif not isinstance(losses, torch.Tensor):
                 losses = torch.tensor(losses, device=device, dtype=torch.float32)
+
+            if sparsh_phase_cfg is not None:
+                losses = masked_action_mse(losses, valid)
+                raw_model._last_loss_parts = {"act": float(losses.detach().mean())}
 
             # Sample-loss clip (opt-in via VTLA_SAMPLE_LOSS_CLIP>0): zero-weight outlier samples
             # in the batch mean. Real manipulation corpora have heavy tails — state-jump chunks
@@ -893,10 +906,17 @@ def train_loop(config: _config.TrainConfig):
             if sparsh_phase_cfg is not None:
                 from n0vtla.training.sparsh_phases import audit_param_groups, clip_trainable_grad_norm_
 
+                if aligning:
+                    # Keep DDP buckets stable and backpropagate through the expert to z.
+                    # grad=None also skips AdamW moments, weight decay and gradient clipping.
+                    for pg in optim.param_groups:
+                        if pg["name"] == "action_expert":
+                            for param in pg["params"]:
+                                param.grad = None
                 grad_norm, clip_ratio = clip_trainable_grad_norm_(
                     optim, max_norm=config.optimizer.clip_gradient_norm
                 )
-                if is_main and (global_step == 0 or global_step % config.log_interval == 0):
+                if raw_model._audit_sparsh:
                     audit = audit_param_groups(
                         raw_model,
                         optim,

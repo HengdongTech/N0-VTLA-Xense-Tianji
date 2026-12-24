@@ -54,10 +54,20 @@ class SparshPhaseConfig:
     vlm_lr: float = 0.0                 # 0.0 in Phase A; ~1e-5 in Phase B
     weight_decay: float = 1e-10
     vlm_weight_decay: float = 1e-10
-    vl_dropout_start: float = 0.05      # Phase A progressive ramp (never 1.0 by default)
+    vl_dropout_start: float = 0.0
+    alignment_steps: int = 500
     vl_dropout_end: float = 0.15
     phase_a_steps: int = 2_000
     freeze_teacher: bool = True         # MUST stay True
+
+    def __post_init__(self):
+        if self.alignment_steps < 0 or self.phase_a_steps < 0:
+            raise ValueError("Sparsh schedule steps must be non-negative")
+        if not (0 <= self.vl_dropout_start <= 1 and 0 <= self.vl_dropout_end <= 1):
+            raise ValueError("VL dropout probabilities must be in [0, 1]")
+
+    def aligning(self, step: int) -> bool:
+        return self.phase == "phase_a" and step < self.alignment_steps
 
     @classmethod
     def phase_a_default(cls) -> "SparshPhaseConfig":
@@ -176,11 +186,21 @@ def build_sparsh_optimizer_param_groups(
 
 
 def compute_vl_dropout_schedule(step: int, phase_cfg: SparshPhaseConfig) -> float:
-    """Gradual Phase-A VL-dropout warmup instead of hard 1.0 masking."""
-    if phase_cfg.phase_a_steps <= 0:
+    """Keep VL available during alignment. Phase B starts at its target probability."""
+    if phase_cfg.aligning(step):
+        return 0.0
+    if phase_cfg.phase == "phase_b" or step >= phase_cfg.phase_a_steps:
         return float(phase_cfg.vl_dropout_end)
-    frac = min(1.0, max(0.0, float(step) / float(phase_cfg.phase_a_steps)))
+    frac = (step - phase_cfg.alignment_steps) / (phase_cfg.phase_a_steps - phase_cfg.alignment_steps)
     return float(phase_cfg.vl_dropout_start + (phase_cfg.vl_dropout_end - phase_cfg.vl_dropout_start) * frac)
+
+
+def masked_action_mse(losses: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """Average valid elements within each sample before sample clipping and DDP averaging."""
+    if valid.dtype != torch.bool or losses.ndim != 3 or losses.shape != valid.shape:
+        raise ValueError("Expected a Boolean action_loss_mask matching losses [B,H,D]")
+    # CanonicalTactileInputs rejects empty masks before collation.
+    return losses.masked_fill(~valid, 0).sum((1, 2)) / valid.sum((1, 2))
 
 
 def clip_trainable_grad_norm_(
@@ -212,6 +232,7 @@ def audit_param_groups(
     groups_summary: list[dict[str, Any]] = []
     all_grads_finite = True
 
+    branch_grads = {"tactile_encoder.tactile_proj": 0.0, "tactile_predictor": 0.0, "z_proj": 0.0}
     for gi, pg in enumerate(optimizer.param_groups):
         gname = str(pg.get("name", f"group_{gi}"))
         pnames = pg.get("param_names", [])
@@ -230,6 +251,10 @@ def audit_param_groups(
                 else:
                     gn = float(torch.linalg.vector_norm(g_det.float()).item())
                     grad_sq += gn * gn
+                    if idx < len(pnames):
+                        for prefix in branch_grads:
+                            if pnames[idx].startswith(prefix + "."):
+                                branch_grads[prefix] += gn * gn
             if prev_param_snapshot is not None and idx < len(pnames):
                 pname = pnames[idx]
                 if pname in prev_param_snapshot:
@@ -283,6 +308,10 @@ def audit_param_groups(
         "frozen_with_nonzero_grad_or_buffer_count": frozen_with_grad,
         "z_gate_value": z_gate_val,
         "z_gate_grad": z_gate_grad,
+        "branch_grad_norms": {k: math.sqrt(v) for k, v in branch_grads.items()},
+        "prev_fallback_count": getattr(model, "_last_prev_fallback_count", None),
+        "z_proj_rms": getattr(model, "_z_proj_rms", None),
+        "gated_z_rms": getattr(model, "_gated_z_rms", None),
         "pre_clip_grad_norm": pre_clip_grad_norm,
         "clipping_ratio": clip_ratio,
         "vl_dropout_prob": vl_dropout_prob,

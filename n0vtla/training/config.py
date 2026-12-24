@@ -519,6 +519,9 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
         repack_map["observation.state"] = "observation.state"
         repack_map["action"] = "action"
         repack_map["action_mask"] = "action_mask"
+        if resolved_prev_s > 0:
+            for key in ("prompt", "task", "action_is_pad"):
+                repack_map[key] = key
         for key in cs.TACTILE_KEYS:
             for suffix in ("_is_pad", "_valid", "_baseline_valid", "_prev_dropped"):
                 repack_map[key + suffix] = key + suffix
