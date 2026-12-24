@@ -159,12 +159,17 @@ class ModelTransformFactory(GroupFactory):
     default_prompt: str | None = None
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
+        tac_size = (
+            (320, 240)
+            if getattr(model_config, "tactile_encoder_type", "dinov2") == "sparsh_vitb16"
+            else None
+        )
         match model_config.model_type:
             case _model.ModelType.PI0:
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        _transforms.ResizeImages(224, 224, tactile_size=tac_size),
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                         ),
@@ -176,7 +181,7 @@ class ModelTransformFactory(GroupFactory):
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        _transforms.ResizeImages(224, 224, tactile_size=tac_size),
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
@@ -470,6 +475,7 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
     default_prompt: str | None = None
     tolerance_s: float = 0.04
     use_delta_eef_actions: bool = True
+    prev_frame_offset: int = 0
     action_sequence_keys: Sequence[str] = ("action",)
 
     @override
@@ -487,7 +493,10 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
             inputs=[canonical_tactile_policy.OptionalRepack(repack_map)]
         )
         data_transforms = _transforms.Group(
-            inputs=[canonical_tactile_policy.CanonicalTactileInputs(flip_wrist_180=False)],
+            inputs=[canonical_tactile_policy.CanonicalTactileInputs(
+                flip_wrist_180=False,
+                has_prev=self.prev_frame_offset > 0,
+            )],
         )
         stats_transforms: list[_transforms.DataTransformFn] = [
             _transforms.RepackTransform({"state": "observation.state", "actions": "action"})
@@ -503,6 +512,8 @@ class LeRobotCanonicalTaskTactileDataConfig(DataConfigFactory):
 
         fps = _get_local_dataset_fps(self.repo_id)
         tactile_offsets = [-_LATENT_BASELINE_FRAMES / fps, 0.0]
+        if self.prev_frame_offset > 0:
+            tactile_offsets.append(-self.prev_frame_offset / fps)
         extra_delta_timestamps = {
             key: list(tactile_offsets) for key in cs.TACTILE_KEYS
         }
@@ -845,6 +856,62 @@ _CONFIGS = [
             repo_id=os.environ.get("VTLA_DATASET_PATH", "/path/to/datasets/canonical_tactile_task"),
             tolerance_s=0.04,
             use_delta_eef_actions=True,
+            default_prompt=os.environ.get("VTLA_DEFAULT_PROMPT", "Perform the task."),
+            assets=AssetsConfig(
+                asset_id=os.environ.get("VTLA_ASSET_ID", "canonical_tactile_task"),
+            ),
+        ),
+        batch_size=64,
+        num_workers=8,
+        log_interval=100,
+        save_interval=5_000,
+        keep_period=10_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2e-5,
+            decay_steps=20_000,
+            decay_lr=2e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        pytorch_weight_path=os.environ.get(
+            "VTLA_PRETRAINED_CHECKPOINT", "/path/to/checkpoints/vtla_pretrained"
+        ),
+        num_train_steps=20_000,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="vtla_sparsh_tactile_posttrain",
+        model=(
+            lambda: __import__(
+                "n0vtla.models_pytorch.n0vtla_policy", fromlist=["N0VTLAConfig"]
+            ).N0VTLAConfig(
+                pi05=True,
+                action_dim=32,
+                action_horizon=50,
+                pytorch_compile_mode=None,
+                tactile_predictor_enabled=True,
+                tactile_mode="latent",
+                tactile_encoder_type="sparsh_vitb16",
+                tactile_sparsh_ckpt=os.environ.get(
+                    "SPARSH_TEACHER_CKPT",
+                    "/Users/ztc/work/sparsh-n0-vtla-20261224/ckpt/ssl-run-20261212-tacverse-2ep/best_teacher_backbone.safetensors",
+                ),
+                tactile_prev_offset=3,
+                tactile_view_embed=True,
+                n_latent=5,
+                predictor_arch="tactile_kv",
+                z_gate_zero_init=True,
+                vl_dropout_prob=0.15,
+                predictor_loss_weight=0.0,
+                tactile_image_keys=cs.TACTILE_SHORT_KEYS,
+            )
+        )(),
+        data=LeRobotCanonicalTaskTactileDataConfig(
+            repo_id=os.environ.get("VTLA_DATASET_PATH", "/path/to/datasets/canonical_tactile_task"),
+            tolerance_s=0.04,
+            use_delta_eef_actions=True,
+            prev_frame_offset=3,
             default_prompt=os.environ.get("VTLA_DEFAULT_PROMPT", "Perform the task."),
             assets=AssetsConfig(
                 asset_id=os.environ.get("VTLA_ASSET_ID", "canonical_tactile_task"),

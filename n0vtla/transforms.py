@@ -343,9 +343,17 @@ class Unnormalize(DataTransformFn):
 class ResizeImages(DataTransformFn):
     height: int
     width: int
+    tactile_size: tuple[int, int] | None = None
+    tactile_key_substrings: tuple[str, ...] = ("_tactile",)
 
     def __call__(self, data: DataDict) -> DataDict:
-        data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        resized = {}
+        for k, v in data["image"].items():
+            if self.tactile_size is not None and any(sub in k for sub in self.tactile_key_substrings):
+                resized[k] = image_tools.resize_tactile_official_43(v, self.tactile_size[0], self.tactile_size[1])
+            else:
+                resized[k] = image_tools.resize_with_pad(v, self.height, self.width)
+        data["image"] = resized
         if "expert_image" in data:
             data["expert_image"] = {
                 k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["expert_image"].items()

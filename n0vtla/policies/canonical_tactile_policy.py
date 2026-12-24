@@ -58,7 +58,9 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
     # flip_wrist_180 cannot express that in a ConcatDataset, which is why 2.0 shipped with the
     # flip silently off — UMI wrist views trained upside-down relative to the arm convention.
     flip_wrist_umi: bool = False
+    has_prev: bool = False
     BASELINE_SUFFIX: str = ".baseline"
+    PREV_SUFFIX: str = ".prev"
     FUTURE_SUFFIX: str = ".future"
 
     def __call__(self, data: dict) -> dict:
@@ -103,14 +105,29 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
         # --- 4 tactile views: SHORT keys, passed through (no de-letterbox), uniform placeholder ---
         for full_key in sorted(cs.TACTILE_KEYS):
             short = cs.short_name(full_key)
-            bk, fk = short + self.BASELINE_SUFFIX, short + self.FUTURE_SUFFIX
+            bk, pk, fk = short + self.BASELINE_SUFFIX, short + self.PREV_SUFFIX, short + self.FUTURE_SUFFIX
             arr = np.asarray(data[full_key]) if full_key in data else None
             if arr is not None and arr.ndim == 4 and arr.shape[0] >= 2:
                 images[short] = _parse_image(arr[1])
                 image_masks[short] = np.True_
                 images[bk] = _parse_image(arr[0])
                 image_masks[bk] = np.True_
-                if arr.shape[0] >= 3:
+                if self.has_prev:
+                    if arr.shape[0] >= 3:
+                        images[pk] = _parse_image(arr[2])
+                        image_masks[pk] = np.True_
+                    else:
+                        images[pk] = tac_placeholder
+                        image_masks[pk] = np.False_
+                    if arr.shape[0] >= 4:
+                        pad = data.get(full_key + "_is_pad")
+                        fut_clamped = bool(np.asarray(pad).reshape(-1)[3]) if pad is not None else False
+                        images[fk] = _parse_image(arr[3])
+                        image_masks[fk] = np.bool_(not fut_clamped)
+                    else:
+                        images[fk] = tac_placeholder
+                        image_masks[fk] = np.False_
+                elif arr.shape[0] >= 3:
                     # Episode-tail clamp: the loader clamps t+50 past the episode end to the LAST
                     # frame and flags it in <key>_is_pad[2]. A clamped frame is NOT a valid z*
                     # target (at the very tail z* = encoder(0), a batch-constant that poisons the
@@ -130,13 +147,19 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
                 image_masks[short] = np.True_
                 images[bk] = tac_placeholder
                 image_masks[bk] = np.False_
+                if self.has_prev:
+                    images[pk] = tac_placeholder
+                    image_masks[pk] = np.False_
                 images[fk] = tac_placeholder
                 image_masks[fk] = np.False_
-            else:  # platform lacks this sensor -> placeholder all 3 (mask False)
+            else:  # platform lacks this sensor -> placeholder (mask False)
                 images[short] = tac_placeholder
                 image_masks[short] = np.False_
                 images[bk] = tac_placeholder
                 image_masks[bk] = np.False_
+                if self.has_prev:
+                    images[pk] = tac_placeholder
+                    image_masks[pk] = np.False_
                 images[fk] = tac_placeholder
                 image_masks[fk] = np.False_
 

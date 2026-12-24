@@ -17,17 +17,24 @@ def _parse_image(image) -> np.ndarray:
 
 
 def _split_tactile_stack(
-    tactile: dict, image: dict, image_mask: dict, baseline_suffix: str, future_suffix: str
+    tactile: dict,
+    image: dict,
+    image_mask: dict,
+    baseline_suffix: str,
+    future_suffix: str,
+    prev_suffix: str = ".prev",
+    has_prev: bool = False,
 ) -> None:
     """Split each latent-tactile frame-stack into model-image keys (in place).
 
     Each ``tactile[key]`` is a delta_timestamps stack with a leading time axis:
       * length 2: ``[baseline(0), current(1)]``            (v0 / e2e).
-      * length 3: ``[baseline(0), current(1), future(2)]`` (when a future frame is loaded).
-    Emits ``<key>`` (current), ``<key><baseline_suffix>`` (frame 0), and — only when a 3rd
-    frame is present — ``<key><future_suffix>`` (frame t+H). A stack with no time axis
-    (delta_timestamps not applied) yields current-only. Shared by ``FlexivTactileInputs`` and
-    the canonical tactile inputs so the two paths can never diverge.
+      * length 3 + has_prev=False: ``[baseline(0), current(1), future(2)]``.
+      * length 3 + has_prev=True:  ``[baseline(0), current(1), prev(2)]``.
+      * length 4 + has_prev=True:  ``[baseline(0), current(1), prev(2), future(3)]``.
+    Emits ``<key>`` (current), ``<key><baseline_suffix>`` (frame 0), optionally
+    ``<key><prev_suffix>`` (frame t-K), and ``<key><future_suffix>`` (frame t+H).
+    Shared by ``FlexivTactileInputs`` and the canonical tactile inputs.
     """
     for key, raw in tactile.items():
         arr = np.asarray(raw)
@@ -36,7 +43,13 @@ def _split_tactile_stack(
             image_mask[key] = np.True_
             image[key + baseline_suffix] = _parse_image(arr[0])
             image_mask[key + baseline_suffix] = np.True_
-            if arr.shape[0] >= 3:
+            if has_prev and arr.shape[0] >= 3:
+                image[key + prev_suffix] = _parse_image(arr[2])
+                image_mask[key + prev_suffix] = np.True_
+                if arr.shape[0] >= 4:
+                    image[key + future_suffix] = _parse_image(arr[3])
+                    image_mask[key + future_suffix] = np.True_
+            elif arr.shape[0] >= 3:
                 # future frame at t+H (index 2). Only emitted for a length-3 stack,
                 # so 2-frame v0 datasets stay byte-identical (no future key).
                 image[key + future_suffix] = _parse_image(arr[2])
@@ -155,7 +168,9 @@ class FlexivTactileInputs(transforms.DataTransformFn):
     """
 
     BASELINE_SUFFIX: str = ".baseline"
+    PREV_SUFFIX: str = ".prev"
     FUTURE_SUFFIX: str = ".future"
+    has_prev: bool = False
 
     def __call__(self, data: dict) -> dict:
         inputs = _build_inputs(data)
@@ -163,7 +178,8 @@ class FlexivTactileInputs(transforms.DataTransformFn):
         if not tactile:
             return inputs
         _split_tactile_stack(tactile, inputs["image"], inputs["image_mask"],
-                             self.BASELINE_SUFFIX, self.FUTURE_SUFFIX)
+                             self.BASELINE_SUFFIX, self.FUTURE_SUFFIX,
+                             prev_suffix=self.PREV_SUFFIX, has_prev=self.has_prev)
         return inputs
 
 

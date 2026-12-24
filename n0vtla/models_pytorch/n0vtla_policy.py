@@ -70,6 +70,10 @@ class N0VTLAConfig(Pi0Config):
     #                     expert suffix, with no gate.
     # The two concat modes require tactile_predictor_enabled=False.
     tactile_mode: str = "latent"
+    tactile_encoder_type: str = "dinov2"      # "dinov2" (default) | "sparsh_vitb16"
+    tactile_sparsh_ckpt: str | None = None    # path to Sparsh .safetensors when tactile_encoder_type="sparsh_vitb16"
+    tactile_prev_offset: int = 3              # previous-frame offset (frames) for 6-ch Sparsh diff pairs
+    tactile_view_embed: bool = False          # optional zero-init per-view embedding added to g
     n_latent: int = 5
     tactile_pool_grid: int = 3          # 1 + pool_grid**2 tokens for g (default DINOv2 layout)
     predictor_n_layers: int = 2
@@ -151,6 +155,44 @@ class N0VTLAConfig(Pi0Config):
 _LEGACY_KEY_PREFIXES = (("tactile_prior.", "tactile_predictor."),)
 
 
+def _build_tactile_encoder(config, llm_dim: int, pool_grid: int):
+    """Instantiate the configured tactile encoder (DINOv2 default or Sparsh ViT-B/16)."""
+    enc_type = str(getattr(config, "tactile_encoder_type", "dinov2"))
+    if enc_type == "dinov2":
+        from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
+
+        return FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+    if enc_type == "sparsh_vitb16":
+        from n0vtla.models_pytorch.tactile_encoder import FrozenSparshViTTactileEncoder
+
+        return FrozenSparshViTTactileEncoder(
+            llm_dim=llm_dim,
+            ckpt_path=getattr(config, "tactile_sparsh_ckpt", None),
+            pool_grid=pool_grid,
+        )
+    raise ValueError(f"Unknown tactile_encoder_type={enc_type!r} (expected 'dinov2' or 'sparsh_vitb16')")
+
+
+def load_n0_base_weights_into_sparsh_policy(
+    model: "N0VTLAPolicy",
+    n0_base_safetensors: str,
+    reset_predictor: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Load N0-VTLA VLM + Action Expert weights without overwriting Sparsh tactile_encoder."""
+    from safetensors.torch import load_file
+
+    raw_state = load_file(n0_base_safetensors, device="cpu")
+    skip_prefixes = ["tactile_encoder."]
+    if reset_predictor:
+        skip_prefixes.extend(["tactile_predictor.", "z_proj."])
+    filtered = {
+        k: v for k, v in raw_state.items()
+        if not any(k.startswith(p) for p in skip_prefixes)
+    }
+    incompatible = model.load_state_dict(filtered, strict=False)
+    return list(incompatible.missing_keys), list(incompatible.unexpected_keys)
+
+
 def _remap_legacy_predictor_keys(
     module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
 ) -> None:
@@ -183,6 +225,7 @@ class N0VTLAPolicy(PI0Pytorch):
         # frame 0 alongside the current "<view>_tactile". v0 loads only [baseline(frame0),
         # current]; there is NO future frame.
         self.BASELINE_SUFFIX = ".baseline"
+        self.PREV_SUFFIX = ".prev"
         # Future frame (tac_{t+H}) key suffix — emitted by the input transform only for a
         # length-3 delta_timestamps stack (policies/flexiv_policy.py::_split_tactile_stack). Absent
         # in v0/e2e (2-frame stack), so _last_tac_f stays None there.
@@ -191,7 +234,9 @@ class N0VTLAPolicy(PI0Pytorch):
         # paths (_compute_z).
         self._last_tac_t: dict[str, torch.Tensor] | None = None
         self._last_tac_0: dict[str, torch.Tensor] | None = None
+        self._last_tac_prev: dict[str, torch.Tensor] | None = None
         self._last_tac_f: dict[str, torch.Tensor] | None = None  # stage-1 future frames (else None)
+        self._last_tac_mask_prev: dict[str, torch.Tensor] | None = None
         self._last_g_mask: torch.Tensor | None = None  # (B, N_g) from _build_g; g→expert pad mask
         # Per-step loss-parts stash for EXTERNAL logging: written by _forward_predictor, read by the
         # trainer (not by this class). v0 holds only {"act": ...}; RESERVED to also carry the
@@ -202,11 +247,13 @@ class N0VTLAPolicy(PI0Pytorch):
         self.tactile_mode = str(getattr(config, "tactile_mode", "latent"))
         if self.tactile_mode != "latent":
             assert not self.tactile_predictor_enabled, "concat modes exclude the z/predictor path"
-            from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
             llm_dim = self.paligemma_with_expert.paligemma.config.hidden_size
             pool_grid = int(getattr(config, "tactile_pool_grid", 3))
-            self.tactile_encoder = FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+            self.tactile_encoder = _build_tactile_encoder(config, llm_dim=llm_dim, pool_grid=pool_grid)
             assert self.tactile_encoder.out_dim == llm_dim
+            if bool(getattr(config, "tactile_view_embed", False)):
+                n_views = max(len(getattr(config, "tactile_image_keys", ()) or ()), 4)
+                self.tactile_view_embed = nn.Parameter(torch.zeros(n_views, 1, llm_dim))
             if self.tactile_mode == "expert_concat":
                 # ZERO-INIT projection, NO gate: step 0 == the base policy (g contributes exactly
                 # nothing) while grad_W = delta·g^T != 0 from the first step — the one-sided-zero
@@ -222,18 +269,20 @@ class N0VTLAPolicy(PI0Pytorch):
             return
 
         # --- predictor submodules (only when enabled) ---
-        from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
         from n0vtla.models_pytorch.tactile_predictor import TactileActionPredictor
 
         llm_dim = self.paligemma_with_expert.paligemma.config.hidden_size
         n_latent = int(getattr(config, "n_latent", 5))
         pool_grid = int(getattr(config, "tactile_pool_grid", 3))
 
-        # Frozen DINOv2 tactile encoder -> (B, n_tokens, llm_dim). n_tokens = 1 + pool_grid**2.
+        # Frozen tactile encoder -> (B, n_tokens, llm_dim). n_tokens = 1 + pool_grid**2.
         # v0 has NO z* target, so n_latent is INDEPENDENT of the encoder token count (no pairing
         # constraint). g (encoder tokens) is only the Predictor's key/value; z stays n_latent.
-        self.tactile_encoder = FrozenDINOv2TactileEncoder(llm_dim=llm_dim, pool_grid=pool_grid)
+        self.tactile_encoder = _build_tactile_encoder(config, llm_dim=llm_dim, pool_grid=pool_grid)
         assert self.tactile_encoder.out_dim == llm_dim
+        if bool(getattr(config, "tactile_view_embed", False)):
+            n_views = max(len(getattr(config, "tactile_image_keys", ()) or ()), 4)
+            self.tactile_view_embed = nn.Parameter(torch.zeros(n_views, 1, llm_dim))
 
         # Predictor: n_latent learned queries -> z (B, n_latent, llm_dim). predictor_arch selects the
         # kv layout: "joint_kv" (A) cross-attends [vl_ctx ; g]; "tactile_kv" (C) cross-attends
@@ -321,6 +370,7 @@ class N0VTLAPolicy(PI0Pytorch):
 
             tac_t: dict[str, torch.Tensor] = {}
             tac_0: dict[str, torch.Tensor] = {}
+            tac_prev: dict[str, torch.Tensor] = {}
             tac_f: dict[str, torch.Tensor] = {}
             # Per-view validity masks. CanonicalTactileInputs emits a zero PLACEHOLDER (image_mask=
             # False) for any tactile view a platform lacks, to keep batch keys uniform across mixed
@@ -330,6 +380,7 @@ class N0VTLAPolicy(PI0Pytorch):
             # tactile and pollutes InfoNCE/recon (migration-review critical fix). mask is (B,) per
             # view; a missing mask -> treat that view as all-real.
             tac_mask: dict[str, torch.Tensor] = {}
+            tac_mask_prev: dict[str, torch.Tensor] = {}
             tac_mask_f: dict[str, torch.Tensor] = {}
             has_masks = hasattr(observation, "image_masks")
             for k in self._tactile_keys(observation.images):
@@ -342,6 +393,12 @@ class N0VTLAPolicy(PI0Pytorch):
                     tac_0[k] = observation.images.pop(bk)
                     if has_masks:
                         observation.image_masks.pop(bk, None)
+                pk = k + self.PREV_SUFFIX
+                if pk in observation.images:
+                    tac_prev[k] = observation.images.pop(pk)
+                    mpk = observation.image_masks.pop(pk, None) if has_masks else None
+                    if mpk is not None:
+                        tac_mask_prev[k] = mpk
                 # Stage-1 future frame (present only for a 3-frame stack); absent in v0/e2e.
                 fk = k + self.FUTURE_SUFFIX
                 if fk in observation.images:
@@ -351,12 +408,14 @@ class N0VTLAPolicy(PI0Pytorch):
                         tac_mask_f[k] = mfk
             self._last_tac_t = tac_t or None
             self._last_tac_0 = tac_0 or None
+            self._last_tac_prev = tac_prev or None
             self._last_tac_f = tac_f or None
             self._last_tac_mask = tac_mask or None
+            self._last_tac_mask_prev = tac_mask_prev or None
             self._last_tac_mask_f = tac_mask_f or None
         else:
-            self._last_tac_t = self._last_tac_0 = self._last_tac_f = None
-            self._last_tac_mask = self._last_tac_mask_f = None
+            self._last_tac_t = self._last_tac_0 = self._last_tac_prev = self._last_tac_f = None
+            self._last_tac_mask = self._last_tac_mask_prev = self._last_tac_mask_f = None
 
         return super()._preprocess_observation(observation, train=train)
 
@@ -387,10 +446,22 @@ class N0VTLAPolicy(PI0Pytorch):
             B = any_img.shape[0] if any_img is not None else 0
             return None, None, torch.zeros(B, dtype=torch.bool)
         view_masks = getattr(self, "_last_tac_mask", None) or {}
+        tac_prev = getattr(self, "_last_tac_prev", None) or {}
+        enc_type = str(getattr(self.config, "tactile_encoder_type", "dinov2"))
+        configured = tuple(getattr(self.config, "tactile_image_keys", ()) or ())
+        view_embed = getattr(self, "tactile_view_embed", None)
         toks, tmask = [], []
-        for k in keys:
-            diff = tac_t[k].float() - tac_0[k].float()
-            tok = self.tactile_encoder(diff)                # (B, n_tokens, D)
+        for idx, k in enumerate(keys):
+            if enc_type == "sparsh_vitb16":
+                pair_6ch = self.tactile_encoder.build_sparsh_pair(tac_t[k], tac_0[k], tac_prev.get(k))
+                tok = self.tactile_encoder(pair_6ch)
+            else:
+                diff = tac_t[k].float() - tac_0[k].float()
+                tok = self.tactile_encoder(diff)                # (B, n_tokens, D)
+            if view_embed is not None:
+                v_idx = configured.index(k) if k in configured else idx
+                if v_idx < view_embed.shape[0]:
+                    tok = tok + view_embed[v_idx].to(dtype=tok.dtype, device=tok.device).unsqueeze(0)
             toks.append(tok)
             rk = view_masks.get(k)
             if rk is None:

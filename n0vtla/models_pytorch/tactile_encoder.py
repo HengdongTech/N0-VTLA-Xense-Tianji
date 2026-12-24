@@ -163,6 +163,153 @@ class FrozenDINOv2TactileEncoder(nn.Module):
         return self.forward(imgs)
 
 
+class FrozenSparshViTTactileEncoder(nn.Module):
+    """Sparsh-Xense ViT-B/16 tactile encoder with trainable LayerNorm + Linear projection.
+
+    Backbone: 6-channel Sparsh ViT-B/16 (320x240, patch 16 -> 20x15 spatial grid,
+    1 register token, sinusoidal pos_embed, frozen).
+    Inputs to ``encode_backbone`` / ``forward`` should be 6-channel background-diff pairs
+    ``[curr_bgdiff, prev_bgdiff]`` in float32 ``[0, 1]`` with shape ``(B, 6, 320, 240)``.
+    Use ``build_sparsh_pair(tac_t, tac_0, tac_prev)`` to convert raw camera frames.
+    Tokens out: ``1 + pool_grid**2`` (default 10: 1 register + 3x3 pooled patch tokens).
+    """
+
+    BACKBONE_DIM = 768
+    IMG_SIZE = (320, 240)
+    PATCH_SIZE = 16
+    GRID_H = 20
+    GRID_W = 15
+    IN_CHANS = 6
+    N_TOKENS = 10
+
+    def __init__(
+        self,
+        llm_dim: int,
+        ckpt_path: str | None = None,
+        pool_grid: int = 3,
+    ) -> None:
+        super().__init__()
+        from n0vtla.models_pytorch.sparsh_vit import build_sparsh_vit_base
+
+        self.pool_grid = pool_grid
+        self.backbone = build_sparsh_vit_base(ckpt_path=ckpt_path, strict=True)
+        for p in self.backbone.parameters():
+            p.requires_grad = False
+        self.backbone.eval()
+        self.tactile_norm = nn.LayerNorm(self.BACKBONE_DIM)
+        self.tactile_proj = nn.Linear(self.BACKBONE_DIM, llm_dim)
+        self.out_dim = llm_dim
+
+    @property
+    def n_tokens(self) -> int:
+        return 1 + self.pool_grid * self.pool_grid
+
+    def train(self, mode: bool = True) -> "FrozenSparshViTTactileEncoder":
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    @staticmethod
+    def _to_unit_float(img: torch.Tensor) -> torch.Tensor:
+        """Convert uint8 [0,255] or openpi float [-1,1]/[0,1] (B,3,H,W) -> float32 [0,1]."""
+        if img.dtype == torch.uint8:
+            return img.float() / 255.0
+        img_f = img.float()
+        if img_f.numel() > 0 and float(img_f.min()) < -0.05:
+            img_f = (img_f + 1.0) * 0.5
+        return img_f.clamp(0.0, 1.0)
+
+    @classmethod
+    def _format_official_43(cls, img: torch.Tensor) -> torch.Tensor:
+        """Pure-PyTorch equivalent of ``preprocess_official_43`` onto (B, 3, 320, 240)."""
+        if img.ndim != 4 or img.shape[1] != 3:
+            raise ValueError(f"Expected (B, 3, H, W) tensor, got {tuple(img.shape)}")
+        h, w = img.shape[-2], img.shape[-1]
+        if h < w:
+            img = torch.rot90(img, k=-1, dims=(-2, -1))
+            h, w = img.shape[-2], img.shape[-1]
+        ratio = 4.0 / 3.0
+        if h == w:
+            w2 = int(round(h * 3.0 / 4.0))
+            x0 = max(0, (w - w2) // 2)
+            img = img[:, :, :, x0 : x0 + w2]
+        elif h / w > ratio + 1e-3:
+            h2 = int(round(w * ratio))
+            y0 = max(0, (h - h2) // 2)
+            img = img[:, :, y0 : y0 + h2, :]
+        elif h / w < ratio - 1e-3:
+            w2 = int(round(h / ratio))
+            x0 = max(0, (w - w2) // 2)
+            img = img[:, :, :, x0 : x0 + w2]
+        if img.shape[-2:] != cls.IMG_SIZE:
+            img = F.interpolate(img, size=cls.IMG_SIZE, mode="bilinear", align_corners=False)
+        return img
+
+    @classmethod
+    def build_sparsh_pair(
+        cls,
+        tac_t: torch.Tensor,
+        tac_0: torch.Tensor,
+        tac_prev: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Build 6-channel ``[curr_bgdiff, prev_bgdiff]`` tensor in float32 [0,1]."""
+        t_u = cls._to_unit_float(tac_t)
+        b_u = cls._to_unit_float(tac_0)
+        curr = (t_u - b_u + 0.5).clamp(0.0, 1.0)
+        curr = cls._format_official_43(curr)
+        if tac_prev is not None:
+            p_u = cls._to_unit_float(tac_prev)
+            prev = (p_u - b_u + 0.5).clamp(0.0, 1.0)
+            prev = cls._format_official_43(prev)
+        else:
+            prev = curr
+        return torch.cat([curr, prev], dim=1)
+
+    def _pool_spatial(self, spatial_tokens: torch.Tensor) -> torch.Tensor:
+        """Reshape (B, 300, D) patch tokens to (B, D, 20, 15) and pool to pool_grid^2."""
+        B, S, D = spatial_tokens.shape
+        expected = self.GRID_H * self.GRID_W
+        if S == expected:
+            gh, gw = self.GRID_H, self.GRID_W
+        else:
+            side = int(S ** 0.5)
+            if side * side != S:
+                raise ValueError(f"Unexpected spatial token count S={S} (expected {expected})")
+            gh = gw = side
+        grid = spatial_tokens.transpose(1, 2).reshape(B, D, gh, gw)
+        pooled = F.adaptive_avg_pool2d(grid, (self.pool_grid, self.pool_grid))
+        return pooled.flatten(2).transpose(1, 2)
+
+    def encode_backbone(self, imgs: torch.Tensor) -> torch.Tensor:
+        """Frozen Sparsh ViT-B/16 -> (B, 1 + pool_grid^2, 768) BEFORE norm/proj."""
+        if imgs.dtype == torch.uint8:
+            imgs = imgs.float() / 255.0
+        else:
+            imgs = imgs.float()
+        if imgs.shape[1] == 3:
+            imgs = torch.cat([imgs, imgs], dim=1)
+        elif imgs.shape[1] != self.IN_CHANS:
+            raise ValueError(f"Expected 3 or {self.IN_CHANS} channels, got {imgs.shape[1]}")
+        if imgs.shape[-2:] != self.IMG_SIZE:
+            imgs = F.interpolate(imgs, size=self.IMG_SIZE, mode="bilinear", align_corners=False)
+
+        with torch.no_grad():
+            feats = self.backbone.forward_features(imgs)
+        reg = feats["x_norm_regtokens"]
+        pooled = self._pool_spatial(feats["x_norm_patchtokens"])
+        return torch.cat([reg, pooled], dim=1)
+
+    def project(self, backbone_tokens: torch.Tensor) -> torch.Tensor:
+        tokens = self.tactile_norm(backbone_tokens.to(self.tactile_norm.weight.dtype))
+        return self.tactile_proj(tokens)
+
+    def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+        return self.project(self.encode_backbone(imgs))
+
+    def __call__(self, imgs: torch.Tensor) -> torch.Tensor:
+        return self.forward(imgs)
+
+
 class TactileCrossAttnLayer(nn.Module):
     """Pre-norm cross-attention + FFN block: queries q attend over key/value kv.
 
