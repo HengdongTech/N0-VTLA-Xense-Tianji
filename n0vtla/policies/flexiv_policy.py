@@ -24,40 +24,45 @@ def _split_tactile_stack(
     future_suffix: str,
     prev_suffix: str = ".prev",
     has_prev: bool = False,
+    tactile_is_pad: dict | None = None,
 ) -> None:
-    """Split each latent-tactile frame-stack into model-image keys (in place).
-
-    Each ``tactile[key]`` is a delta_timestamps stack with a leading time axis:
-      * length 2: ``[baseline(0), current(1)]``            (v0 / e2e).
-      * length 3 + has_prev=False: ``[baseline(0), current(1), future(2)]``.
-      * length 3 + has_prev=True:  ``[baseline(0), current(1), prev(2)]``.
-      * length 4 + has_prev=True:  ``[baseline(0), current(1), prev(2), future(3)]``.
-    Emits ``<key>`` (current), ``<key><baseline_suffix>`` (frame 0), optionally
-    ``<key><prev_suffix>`` (frame t-K), and ``<key><future_suffix>`` (frame t+H).
-    Shared by ``FlexivTactileInputs`` and the canonical tactile inputs.
-    """
+    """Split each latent-tactile frame-stack into model-image keys (in place)."""
     for key, raw in tactile.items():
         arr = np.asarray(raw)
+        pad = None
+        if tactile_is_pad is not None and key in tactile_is_pad:
+            pad = np.asarray(tactile_is_pad[key], dtype=bool).reshape(-1)
         if arr.ndim == 4 and arr.shape[0] >= 2:
+            curr_valid = not bool(pad[1]) if (pad is not None and pad.size > 1) else True
             image[key] = _parse_image(arr[1])
-            image_mask[key] = np.True_
+            image_mask[key] = np.bool_(curr_valid)
             image[key + baseline_suffix] = _parse_image(arr[0])
             image_mask[key + baseline_suffix] = np.True_
-            if has_prev and arr.shape[0] >= 3:
-                image[key + prev_suffix] = _parse_image(arr[2])
-                image_mask[key + prev_suffix] = np.True_
+            if has_prev:
+                if arr.shape[0] >= 3 and curr_valid:
+                    image[key + prev_suffix] = _parse_image(arr[2])
+                    image_mask[key + prev_suffix] = np.True_
+                else:
+                    image[key + prev_suffix] = np.zeros_like(image[key])
+                    image_mask[key + prev_suffix] = np.False_
                 if arr.shape[0] >= 4:
+                    fut_clamped = bool(pad[3]) if (pad is not None and pad.size > 3) else False
                     image[key + future_suffix] = _parse_image(arr[3])
-                    image_mask[key + future_suffix] = np.True_
+                    image_mask[key + future_suffix] = np.bool_(not fut_clamped)
             elif arr.shape[0] >= 3:
-                # future frame at t+H (index 2). Only emitted for a length-3 stack,
-                # so 2-frame v0 datasets stay byte-identical (no future key).
+                fut_clamped = bool(pad[2]) if (pad is not None and pad.size > 2) else False
                 image[key + future_suffix] = _parse_image(arr[2])
-                image_mask[key + future_suffix] = np.True_
+                image_mask[key + future_suffix] = np.bool_(not fut_clamped)
         else:
-            # No time axis (e.g. delta_timestamps not applied): current only, no baseline.
-            image[key] = _parse_image(arr)
+            # No baseline frame available -> mark baseline_mask=False.
+            curr_img = _parse_image(arr)
+            image[key] = curr_img
             image_mask[key] = np.True_
+            image[key + baseline_suffix] = np.zeros_like(curr_img)
+            image_mask[key + baseline_suffix] = np.False_
+            if has_prev:
+                image[key + prev_suffix] = np.zeros_like(curr_img)
+                image_mask[key + prev_suffix] = np.False_
 
 
 def _build_inputs(data: dict) -> dict:

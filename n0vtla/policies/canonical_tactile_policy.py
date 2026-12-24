@@ -44,7 +44,7 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
     """Canonical → model input for the tactile action-predictor path.
 
     ``latent_tactile``: each tactile column arrives as a delta_timestamps
-    stack ``(T, H, W, C)`` = ``[baseline(0), current(1), future(2)]`` (future absent → length 2).
+    stack ``(T, H, W, C)`` = ``[baseline, current, prev?, future?]`` with prev selected by has_prev.
     ``flip_wrist_180`` rotates the (real) wrist RGB 180° for UMI entries to match the arm-cam
     convention; tactile is orientation-invariant (a contact diff) so it is NOT flipped.
     Tactile frames are passed through untouched (no de-letterbox) — see module docstring diff #2.
@@ -102,47 +102,56 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
                 if bool(image_masks.get(k, np.False_)):
                     images[k] = np.ascontiguousarray(images[k][::-1, ::-1])
 
-        # --- 4 tactile views: SHORT keys, passed through (no de-letterbox), uniform placeholder ---
+        # --- 4 tactile views: SHORT keys, strict baseline/prev/future validity masks ---
         for full_key in sorted(cs.TACTILE_KEYS):
             short = cs.short_name(full_key)
             bk, pk, fk = short + self.BASELINE_SUFFIX, short + self.PREV_SUFFIX, short + self.FUTURE_SUFFIX
             arr = np.asarray(data[full_key]) if full_key in data else None
-            if arr is not None and arr.ndim == 4 and arr.shape[0] >= 2:
-                images[short] = _parse_image(arr[1])
-                image_masks[short] = np.True_
-                images[bk] = _parse_image(arr[0])
-                image_masks[bk] = np.True_
+            if self.has_prev and arr is not None and np.issubdtype(arr.dtype, np.floating):
+                if not np.isfinite(arr).all() or arr.min() < 0 or arr.max() > 1:
+                    raise ValueError(f"{full_key} expects raw float pixels in [0, 1] or uint8")
+            pad_raw = data.get(full_key + "_is_pad")
+            pad = np.asarray(pad_raw, dtype=bool).reshape(-1) if pad_raw is not None else None
+            explicit_valid = bool(data.get(full_key + "_valid", True))
+            explicit_bg_valid = bool(data.get(full_key + "_baseline_valid", True))
+
+            if arr is not None and arr.ndim == 4 and arr.shape[0] >= 2 and explicit_valid:
+                curr_pad = bool(pad[1]) if (pad is not None and pad.size > 1) else False
+                curr_valid = not curr_pad
+                # Note: pad[0] is expected True when baseline is fetched via -BIG clamp to frame 0;
+                # baseline invalidation uses explicit_bg_valid (or single-frame missing baseline below).
+                bg_valid = explicit_bg_valid
+
+                images[short] = _parse_image(arr[1]) if curr_valid else tac_placeholder
+                image_masks[short] = np.bool_(curr_valid)
+                images[bk] = _parse_image(arr[0]) if bg_valid else tac_placeholder
+                image_masks[bk] = np.bool_(bg_valid)
+
                 if self.has_prev:
-                    if arr.shape[0] >= 3:
-                        images[pk] = _parse_image(arr[2])
-                        image_masks[pk] = np.True_
+                    if arr.shape[0] >= 3 and curr_valid:
+                        # prev clamp at episode start (clamped to frame 0) is expected Teacher behavior
+                        # when pad[2] is True at episode start; any explicit drop flag invalidates prev_mask.
+                        prev_drop = bool(data.get(full_key + "_prev_dropped", False))
+                        images[pk] = _parse_image(arr[2]) if not prev_drop else tac_placeholder
+                        image_masks[pk] = np.bool_(not prev_drop)
                     else:
                         images[pk] = tac_placeholder
                         image_masks[pk] = np.False_
                     if arr.shape[0] >= 4:
-                        pad = data.get(full_key + "_is_pad")
-                        fut_clamped = bool(np.asarray(pad).reshape(-1)[3]) if pad is not None else False
+                        fut_clamped = bool(pad[3]) if (pad is not None and pad.size > 3) else False
                         images[fk] = _parse_image(arr[3])
                         image_masks[fk] = np.bool_(not fut_clamped)
                     else:
                         images[fk] = tac_placeholder
                         image_masks[fk] = np.False_
                 elif arr.shape[0] >= 3:
-                    # Episode-tail clamp: the loader clamps t+50 past the episode end to the LAST
-                    # frame and flags it in <key>_is_pad[2]. A clamped frame is NOT a valid z*
-                    # target (at the very tail z* = encoder(0), a batch-constant that poisons the
-                    # InfoNCE pool). Keep the pixels (batch shape uniformity) but mask False so
-                    # the row is dropped from the tactile signal. NB: is_pad[0] (baseline)
-                    # is True BY DESIGN (the -100000-frame offset clamps to frame 0 — that IS the
-                    # baseline) and must NOT be consulted.
-                    pad = data.get(full_key + "_is_pad")
-                    fut_clamped = bool(np.asarray(pad).reshape(-1)[2]) if pad is not None else False
+                    fut_clamped = bool(pad[2]) if (pad is not None and pad.size > 2) else False
                     images[fk] = _parse_image(arr[2])
                     image_masks[fk] = np.bool_(not fut_clamped)
                 else:  # no-future mode: placeholder keeps batch keys uniform
                     images[fk] = tac_placeholder
                     image_masks[fk] = np.False_
-            elif arr is not None and arr.ndim == 3:  # single frame, no delta_timestamps
+            elif arr is not None and arr.ndim == 3 and explicit_valid:  # single frame, NO baseline
                 images[short] = _parse_image(arr)
                 image_masks[short] = np.True_
                 images[bk] = tac_placeholder
@@ -152,7 +161,7 @@ class CanonicalTactileInputs(transforms.DataTransformFn):
                     image_masks[pk] = np.False_
                 images[fk] = tac_placeholder
                 image_masks[fk] = np.False_
-            else:  # platform lacks this sensor -> placeholder (mask False)
+            else:  # platform lacks this sensor or explicitly invalid -> placeholder (mask False)
                 images[short] = tac_placeholder
                 image_masks[short] = np.False_
                 images[bk] = tac_placeholder

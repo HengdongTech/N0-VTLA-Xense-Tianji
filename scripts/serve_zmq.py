@@ -5,10 +5,14 @@ Serves an N0-VTLA policy with or without the latent tactile predictor. The tacti
 auto-detected from the training config, so the same serve and the same wire protocol drive all
 of them:
 
+  * ``vtla_sparsh_tactile_posttrain`` canonical [baseline, current, history] with capture_timestamp
   * ``flexiv_vision_reference``   base policy, no tactile    (FlexivEEFInputs)
   * ``flexiv_tactile_reference``  base + tactile predictor   (FlexivTactileInputs)
   * ``sim_single_arm_tactile``    UniVTAC single-arm, joint  (FlexivTactileInputs)
   * ``sim_dual_arm_tactile``      NeoSim dual-arm, joint     (FlexivTactileInputs)
+
+For Sparsh send reset, then timestamped observe_tactile frames during action chunks and
+a timestamped current frame with predict. Canonical view names map by sensor ID.
 
 Why the data dict is built here (not via a repack transform)
 ------------------------------------------------------------
@@ -101,8 +105,13 @@ import msgpack
 import numpy as np
 import zmq
 
-from n0vtla.policies import policy_config as _policy_config
-from n0vtla.training import config as _config
+import uuid
+
+from n0vtla_client.tactile_ring_buffer import (
+    TactileFrameRecord,
+    TactileRingBuffer,
+    map_tactile_wire_keys_by_id,
+)
 
 # Client wire key -> model camera key consumed by FlexivEEFInputs / FlexivTactileInputs.
 # All 3 RGB views are always sent. The model camera keys correspond, in the LeRobot
@@ -113,22 +122,12 @@ CAM_MAP = {
     "observation/secondary_image": "cam_right_wrist",  # second_third_view
 }
 
-# Preferred ordering of tactile wire keys. Client tactile frames are matched POSITIONALLY onto
-# the model's ``tactile_image_keys`` (the authoritative, ordered view list from the training
-# config): after sorting the client's tactile keys by this preference (then alphabetically for
-# any not listed), key i feeds tactile view i. Single-arm gripper = 2 fingers; dual-arm = 4.
-TAC_WIRE_ORDER = (
-    "observation/left_tactile",
-    "observation/right_tactile",
-    "observation/left_wrist_left_tactile",
-    "observation/left_wrist_right_tactile",
-    "observation/right_wrist_left_tactile",
-    "observation/right_wrist_right_tactile",
-)
-
-# A tactile wire key is any request key of this shape.
-_TAC_PREFIX = "observation/"
-_TAC_SUFFIX = "_tactile"
+# Sparsh uses the canonical training schema before CanonicalTactileInputs.
+CANONICAL_CAMERAS = {
+    "cam_high": "observation.image.third_view",
+    "cam_left_wrist": "observation.image.left_wrist_view",
+    "cam_right_wrist": "observation.image.second_third_view",
+}
 
 # Escape hatch for datasets that were themselves built by squashing native frames to 224x224.
 # Off by default: the released checkpoints were trained on native-resolution frames that
@@ -208,59 +207,55 @@ class VtlaZmqServer:
         # tactile_views is the ordered list of model view names (empty => control/base model).
         self._tactile_views = list(tactile_views)
         self._tactile_enabled = bool(tactile_views)
-        # Per-episode tactile baseline (tac_0): {view_name: HWC uint8}. None until first predict
-        # after a reset.
-        self._baseline: dict[str, np.ndarray] | None = None
+        model_cfg = getattr(getattr(policy, "_model", None), "config", None)
+        self._prev_delta_s = float(getattr(model_cfg, "prev_delta_s", 0.1))
+        self._has_prev = str(getattr(model_cfg, "tactile_encoder_type", "dinov2")) == "sparsh_vitb16"
+        if self._has_prev and _SQUASH:
+            raise ValueError("Sparsh requires native sensor frames. Disable VTLA_SERVE_SQUASH.")
+        self._session_id = str(uuid.uuid4())
+        self._episode_counter = 0
+        self._frame_counter = 0
+        self._ring_buffer = TactileRingBuffer(prev_delta_s=self._prev_delta_s, max_dt_error_s=0.04)
+        self._ring_buffer.reset(session_id=self._session_id, episode_id=self._episode_counter)
 
     # ------------------------------------------------------------------ reset
     def _reset(self) -> dict:
-        """Start a new episode: drop the tactile baseline so the next predict re-captures it."""
-        self._baseline = None
+        """Start a new episode: drop the tactile baseline and reset ring buffer."""
+        self._episode_counter += 1
+        self._frame_counter = 0
+        self._ring_buffer.reset(session_id=self._session_id, episode_id=self._episode_counter)
         if self._tactile_enabled:
-            logging.info("reset: cleared tactile baseline (%d views)", len(self._tactile_views))
+            logging.info("reset: cleared tactile baseline & ring buffer (%d views)", len(self._tactile_views))
         else:
             logging.info("reset: no-op (control model has no tactile)")
         return {"status": "ok"}
 
     # -------------------------------------------------------------- tactile
     def _collect_current_tactile(self, msg: dict) -> dict[str, np.ndarray]:
-        """Decode the tactile frames the client sent, keyed by MODEL view name.
+        """Decode tactile frames keyed explicitly by sensor ID (never positional zip)."""
+        wire_map = map_tactile_wire_keys_by_id(msg, self._tactile_views)
+        return {view: _decode_image(msg[wire_key]) for view, wire_key in wire_map.items()}
 
-        Client tactile keys are ``observation/<x>_tactile``; they are ordered by
-        ``TAC_WIRE_ORDER`` (then alphabetically) and matched positionally onto
-        ``self._tactile_views``. Views the client did not send are simply omitted. Generalizes
-        to N views (2 single-arm / 4 dual-arm) — no hardcoded count.
-        """
-        wire_keys = [
-            k
-            for k in msg
-            if isinstance(k, str) and k.startswith(_TAC_PREFIX) and k.endswith(_TAC_SUFFIX)
-        ]
-        wire_keys.sort(
-            key=lambda k: (TAC_WIRE_ORDER.index(k) if k in TAC_WIRE_ORDER else len(TAC_WIRE_ORDER), k)
-        )
-        if len(wire_keys) > len(self._tactile_views):
-            logging.warning(
-                "client sent %d tactile views but model expects %d (%s); using the first %d",
-                len(wire_keys),
-                len(self._tactile_views),
-                self._tactile_views,
-                len(self._tactile_views),
-            )
-        return {view: _decode_image(msg[wk]) for view, wk in zip(self._tactile_views, wire_keys)}
+    def _record_tactile(self, msg: dict) -> dict[str, TactileFrameRecord]:
+        frames = self._collect_current_tactile(msg)
+        if not frames:
+            return {}
+        timestamp = msg.get("capture_timestamp", msg.get("timestamp"))
+        if self._has_prev and timestamp is None:
+            raise ValueError("Sparsh requires capture_timestamp in seconds for tactile frames")
+        cap_ts = float(timestamp) if timestamp is not None else time.monotonic()
+        frame_id = int(msg.get("frame_id", self._frame_counter))
+        self._frame_counter = max(self._frame_counter + 1, frame_id + 1)
+        records = {}
+        for view, cur in frames.items():
+            rec = TactileFrameRecord(self._session_id, self._episode_counter, view, cap_ts, frame_id, cur)
+            self._ring_buffer.push(rec)
+            records[view] = rec
+        return records
 
     # ------------------------------------------------------------- predict
     def _predict(self, msg: dict) -> dict:
-        """Run one inference and return the reply dict.
-
-        Builds exactly the dict FlexivEEFInputs/FlexivTactileInputs consume (images, state,
-        optional prompt, optional tactile), runs the policy, and zero-pads actions to 32 dims.
-        For prior models, pairs the live tactile (tac_t) with the per-episode baseline (tac_0),
-        capturing that baseline on the FIRST predict after a reset.
-
-        Returns the FULL model action horizon (``action_horizon`` steps); the client MUST
-        execute every step — see the DEPLOYMENT note in the module docstring.
-        """
+        """Run one inference and return the reply dict."""
         t0 = time.monotonic()
 
         # state -> self._state_dim (must match the width norm_stats were computed at;
@@ -296,35 +291,38 @@ class VtlaZmqServer:
         if prompt:
             data["prompt"] = prompt
 
-        # Tactile predictor: pair the live frame (tac_t) with the per-episode baseline (tac_0).
+        ring_telemetry = None
+        if self._has_prev:
+            data["observation.state"] = data.pop("state")
+            for cam, image in data.pop("images").items():
+                data[CANONICAL_CAMERAS[cam]] = image
         if self._tactile_enabled:
-            tac_now = self._collect_current_tactile(msg)
-            if tac_now:
-                if self._baseline is None:
-                    # First predict after reset: the current frame IS the episode baseline.
-                    self._baseline = {v: img.copy() for v, img in tac_now.items()}
-                    logging.info("captured tactile baseline for views: %s", list(tac_now))
-                tactile: dict = {}
-                for view, cur in tac_now.items():
-                    base = self._baseline.get(view, cur)  # missing baseline for a late view -> no-contact
-                    # (2, H, W, 3): index 0 = baseline (tac_0), index 1 = current (tac_t).
-                    tactile[view] = np.stack([base, cur], axis=0)
-                data["tactile"] = tactile
-            else:
-                logging.warning(
-                    "tactile-prior model but request carried no tactile views; "
-                    "running prior with no contact signal"
-                )
+            records = self._record_tactile(msg)
+            for view, rec in records.items():
+                base = self._ring_buffer.get_baseline(view).image
+                if self._has_prev:
+                    hist = self._ring_buffer.query_history(
+                        session_id=rec.session_id, episode_id=rec.episode_id, sensor_id=view,
+                        current_timestamp=rec.capture_timestamp, current_frame_id=rec.frame_id,
+                        fallback_current_record=rec,
+                    )
+                    key = "observation.image." + view
+                    data[key] = np.stack([base, rec.image, hist.record.image])
+                    data[key + "_prev_dropped"] = hist.used_fallback
+                else:
+                    data.setdefault("tactile", {})[view] = np.stack([base, rec.image])
+            ring_telemetry = self._ring_buffer.telemetry()
 
         actions = np.asarray(self._policy.infer(data)["actions"], dtype=np.float32)
         actions = _pad_actions(actions, 32)
-        # actions is [action_horizon, 32]; the client MUST execute the FULL horizon — a shorter
-        # execution stride drops the chunk-tail gripper close (see module DEPLOYMENT note).
-        return {
+        reply = {
             "status": "ok",
             "actions": actions.tolist(),
             "infer_time_ms": (time.monotonic() - t0) * 1000.0,
         }
+        if ring_telemetry is not None:
+            reply["tactile_ring_telemetry"] = ring_telemetry
+        return reply
 
     # ------------------------------------------------------------------ loop
     def run(self) -> None:
@@ -345,6 +343,12 @@ class VtlaZmqServer:
                 cmd = msg.get("cmd", "predict")
                 if cmd == "reset":
                     reply = self._reset()
+                elif cmd == "observe_tactile" and self._has_prev:
+                    # Keep sampling during execution of a multi-step action chunk.
+                    recorded = self._record_tactile(msg)
+                    if not recorded:
+                        raise ValueError("observe_tactile requires a configured sensor")
+                    reply = {"status": "ok", "views": list(recorded)}
                 elif cmd == "predict":
                     reply = self._predict(msg)
                 else:
@@ -365,6 +369,9 @@ def main() -> None:
     cli = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, force=True)
+    from n0vtla.policies import policy_config as _policy_config
+    from n0vtla.training import config as _config
+
     train_config = _config.get_config(cli.config)
     policy = _policy_config.create_trained_policy(
         train_config, cli.ckpt, default_prompt=cli.default_prompt

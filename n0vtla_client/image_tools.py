@@ -91,3 +91,28 @@ def resize_tactile_official_43(
         out.append(im)
     stacked = np.stack(out)
     return stacked.reshape(*original_shape[:-3], *stacked.shape[-3:])
+
+
+def preprocess_tactile_bgdiff_official_43(
+    curr: np.ndarray,
+    prev: np.ndarray | None,
+    bg: np.ndarray,
+    *,
+    height: int = 320,
+    width: int = 240,
+    allow_missing_prev_fallback: bool = True,
+) -> np.ndarray:
+    """Compute signed bgdiff at RAW resolution BEFORE rotate + center crop + bilinear resize.
+
+    Accepts ``uint8`` [0, 255] or ``float32`` [0, 1] HWC images and returns float32 ``[0, 1]``
+    6-channel ``(height, width, 6)`` arrays without intermediate uint8 quantization after diff.
+    """
+    # Import lazily so the standalone RGB client still works without the model package.
+    from n0vtla.models_pytorch.sparsh_preprocess import build_sparsh_pair_numpy
+
+    return build_sparsh_pair_numpy(
+        curr, prev, bg,
+        encoding="uint8_rgb_0_255" if np.asarray(curr).dtype == np.uint8 else "float_rgb_0_1",
+        target_hw=(height, width),
+        allow_missing_prev_fallback=allow_missing_prev_fallback,
+    )

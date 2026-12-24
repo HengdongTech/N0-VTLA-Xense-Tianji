@@ -304,6 +304,29 @@ class SparshVisionTransformer(nn.Module):
             "x_prenorm": tokens,
         }
 
+    def forward_intermediate_layers(
+        self,
+        x: torch.Tensor,
+        layers_1based: tuple[int, ...] = (8, 10, 12),
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """Extract normalized register and patch tokens from requested 1-based block indices (1..depth)."""
+        wanted = set(int(i) for i in layers_1based)
+        invalid = [i for i in wanted if i < 1 or i > self.n_blocks]
+        if invalid:
+            raise ValueError(f"Invalid 1-based layer indices {invalid} for depth={self.n_blocks}")
+        tokens = self.prepare_tokens(x)
+        n_reg = self.num_register_tokens
+        outputs: dict[int, dict[str, torch.Tensor]] = {}
+        for idx, blk in enumerate(self.blocks, start=1):
+            tokens = blk(tokens)
+            if idx in wanted:
+                x_norm = self.norm(tokens)
+                outputs[idx] = {
+                    "x_norm_regtokens": x_norm[:, :n_reg],
+                    "x_norm_patchtokens": x_norm[:, n_reg:],
+                }
+        return outputs
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         feats = self.forward_features(x)
         if self.num_register_tokens > 0:
@@ -314,8 +337,30 @@ class SparshVisionTransformer(nn.Module):
 def build_sparsh_vit_base(
     ckpt_path: str | None = None,
     strict: bool = True,
+    *,
+    allow_random_backbone: bool = False,
+    expected_sha256: str | None = None,
 ) -> SparshVisionTransformer:
-    """Construct ViT-B/16 Sparsh backbone and optionally load ``.safetensors`` weights."""
+    """Construct ViT-B/16 Sparsh backbone and load ``.safetensors`` weights.
+
+    Fails closed when ``ckpt_path`` is missing unless ``allow_random_backbone=True``
+    is explicitly passed for synthetic unit tests.
+    """
+    from pathlib import Path
+
+    from n0vtla.models_pytorch.sparsh_preprocess import compute_file_sha256
+
+    if not ckpt_path:
+        if not allow_random_backbone:
+            raise ValueError(
+                "build_sparsh_vit_base requires a valid ckpt_path (Teacher/Official Sparsh .safetensors); "
+                "refusing to silently instantiate a frozen random backbone."
+            )
+    else:
+        ckpt_file = Path(ckpt_path)
+        if not ckpt_file.is_file():
+            raise FileNotFoundError(f"Sparsh backbone checkpoint not found: {ckpt_file}")
+
     model = SparshVisionTransformer(
         img_size=(320, 240),
         patch_size=16,
@@ -334,9 +379,20 @@ def build_sparsh_vit_base(
     if ckpt_path:
         from safetensors.torch import load_file
 
+        actual_sha = compute_file_sha256(ckpt_path)
+        if expected_sha256 is not None and actual_sha != expected_sha256:
+            raise ValueError(
+                f"Sparsh backbone SHA256 mismatch for {ckpt_path}: "
+                f"expected {expected_sha256}, got {actual_sha}"
+            )
         state = load_file(ckpt_path, device="cpu")
         if not strict:
             model.load_state_dict(state, strict=False)
         else:
             model.load_state_dict(state, strict=True)
+        model._sparsh_ckpt_path = str(ckpt_path)  # type: ignore[attr-defined]
+        model._sparsh_ckpt_sha256 = actual_sha  # type: ignore[attr-defined]
+    else:
+        model._sparsh_ckpt_path = None  # type: ignore[attr-defined]
+        model._sparsh_ckpt_sha256 = None  # type: ignore[attr-defined]
     return model

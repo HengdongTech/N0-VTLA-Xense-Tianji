@@ -669,9 +669,14 @@ def _decode_video_frames_precise_pyav(
     is_within_tol = min_dist < tol
     if not bool(is_within_tol.all()):
         worst = float(min_dist.max())
-        if worst > 2.0:
+        # Enforce tight physical-time accuracy on tactile streams (~100 ms Sparsh history contract)
+        # while retaining the 2.0s legacy fallback tolerance only for non-tactile RGB streams.
+        is_tactile_stream = "_tactile" in path_str
+        max_allowed = tol if is_tactile_stream else 2.0
+        if worst > max_allowed:
             raise AssertionError(
-                f"Query timestamps violate even the 2s fallback tolerance ({min_dist[~is_within_tol]})."
+                f"Query timestamps violate {'tactile' if is_tactile_stream else 'legacy 2s'} tolerance "
+                f"(worst={worst:.4f}s > {max_allowed:.4f}s, {min_dist[~is_within_tol]})."
                 f"\nqueried: {query_tensor}\nloaded: {loaded_ts}\nvideo: {path_str}"
             )
         warned = getattr(_decode_video_frames_precise_pyav, "_warned", None)

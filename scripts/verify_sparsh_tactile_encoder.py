@@ -12,10 +12,8 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SPARSH_REPO = Path("/Users/ztc/work/sparsh-xtac-eight-20261204")
-DEFAULT_CKPT = Path(
-    "/Users/ztc/work/sparsh-n0-vtla-20261224/ckpt/ssl-run-20261212-tacverse-2ep/best_teacher_backbone.safetensors"
-)
+SPARSH_REPO = Path(os.environ.get("SPARSH_REPO", Path.home() / "repos" / "sparsh"))
+DEFAULT_CKPT = REPO_ROOT / "models/sparsh/best_teacher_backbone.safetensors"
 
 
 def _ensure_stub_pkg(name: str, path: Path) -> None:
@@ -33,13 +31,19 @@ def main() -> None:
     # 1. Bytecode compile check across all modified/added Python files.
     files_to_compile = [
         REPO_ROOT / "n0vtla_client/image_tools.py",
+        REPO_ROOT / "n0vtla_client/tactile_ring_buffer.py",
         REPO_ROOT / "n0vtla/transforms.py",
+        REPO_ROOT / "n0vtla/models_pytorch/sparsh_preprocess.py",
         REPO_ROOT / "n0vtla/models_pytorch/sparsh_vit.py",
         REPO_ROOT / "n0vtla/models_pytorch/tactile_encoder.py",
         REPO_ROOT / "n0vtla/models_pytorch/tactile_predictor.py",
+        REPO_ROOT / "n0vtla/models_pytorch/checkpoint_io.py",
         REPO_ROOT / "n0vtla/models_pytorch/n0vtla_policy.py",
         REPO_ROOT / "n0vtla/policies/flexiv_policy.py",
         REPO_ROOT / "n0vtla/policies/canonical_tactile_policy.py",
+        REPO_ROOT / "scripts/train_pytorch.py",
+        REPO_ROOT / "scripts/serve_zmq.py",
+        REPO_ROOT / "n0vtla/training/sparsh_phases.py",
         REPO_ROOT / "n0vtla/training/config.py",
         REPO_ROOT / "scripts/train_n0vtla.py",
     ]
@@ -58,8 +62,11 @@ def main() -> None:
     from n0vtla.models_pytorch.tactile_encoder import FrozenSparshViTTactileEncoder, TactileEncoder
     from n0vtla.models_pytorch.tactile_predictor import TactileActionPredictor
 
-    # 2. Strict load of best_teacher_backbone.safetensors + freeze/eval invariant.
-    encoder = FrozenSparshViTTactileEncoder(llm_dim=2048, ckpt_path=str(ckpt_path), pool_grid=3)
+    # 2. Strict load of best_teacher_backbone.safetensors + freeze/eval invariant (4x3 & 3x3 pooling).
+    encoder = FrozenSparshViTTactileEncoder(
+        llm_dim=2048, ckpt_path=str(ckpt_path), pool_grid=(4, 3), pooling_mode="register_plus_4x3"
+    )
+    assert encoder.n_tokens == 13
     assert isinstance(encoder, TactileEncoder)
     bb_tensors = list(encoder.backbone.state_dict().values())
     assert len(bb_tensors) == 174, f"Expected 174 tensors, got {len(bb_tensors)}"
@@ -81,6 +88,28 @@ def main() -> None:
 
     einops_available = importlib.util.find_spec("einops") is not None
     if einops_available and SPARSH_REPO.is_dir():
+        class _StubMod(types.ModuleType):
+            def __init__(self, name: str) -> None:
+                super().__init__(name)
+                self.__file__ = None  # type: ignore[assignment]
+                self.__path__ = []  # type: ignore[attr-defined]
+            def __getattr__(self, item: str):
+                if item.startswith("__") and item.endswith("__"):
+                    raise AttributeError(item)
+                if item == "rank_zero_only":
+                    return lambda fn: fn
+                return _StubMod(f"{self.__name__}.{item}")
+
+            def __call__(self, *args, **kwargs):
+                return None
+        for dep in ("omegaconf", "rich", "rich.tree", "rich.syntax", "cv2", "lightning", "lightning.fabric", "lightning.fabric.utilities"):
+            base = dep.split(".")[0]
+            if base not in sys.modules and importlib.util.find_spec(base) is not None:
+                continue
+            if dep not in sys.modules:
+                sys.modules[dep] = _StubMod(dep)
+        if "lightning.fabric.utilities" in sys.modules and not hasattr(sys.modules["lightning.fabric.utilities"], "rank_zero_only"):
+            sys.modules["lightning.fabric.utilities"].rank_zero_only = lambda fn: fn  # type: ignore[attr-defined]
         sys.path.insert(0, str(SPARSH_REPO))
         from safetensors.torch import load_file
         from tactile_ssl.model import vit_base
@@ -102,7 +131,7 @@ def main() -> None:
         assert fb.shape == (2, 192) and torch.isfinite(fb).all()
         pe = encoder.backbone.pos_embed(torch.device("cpu"))
         assert pe.shape == (300, 768) and torch.isfinite(pe).all()
-        print("[3/7] Positional grid & forward_features PASS (einops not installed on Mac; upstream parity skipped, run standalone parity formula OK)")
+        print("[3/7] Positional grid & forward_features PASS (upstream parity skipped, set SPARSH_REPO and install einops)")
 
     # 4. End-to-end forward + backward with TactileActionPredictor + tactile_view_embed.
     torch.manual_seed(7)
@@ -115,22 +144,22 @@ def main() -> None:
     tac_0_u8 = torch.randint(40, 200, (2, 3, 400, 700), dtype=torch.uint8)
     tac_prev_u8 = torch.clamp(tac_0_u8.int() + torch.randint(-15, 16, (2, 3, 400, 700)), 0, 255).to(torch.uint8)
     tac_t_u8 = torch.clamp(tac_0_u8.int() + torch.randint(-30, 31, (2, 3, 400, 700)), 0, 255).to(torch.uint8)
-    pair_u8 = encoder.build_sparsh_pair(tac_t_u8, tac_0_u8, tac_prev_u8)
+    pair_u8 = encoder.build_sparsh_pair(tac_t_u8, tac_0_u8, tac_prev_u8, encoding="uint8_rgb_0_255")
     assert pair_u8.shape == (2, 6, 320, 240) and pair_u8.dtype == torch.float32
     assert float(pair_u8.min()) >= 0.0 and float(pair_u8.max()) <= 1.0
 
-    # Case B: openpi float [-1, 1] (2, 3, 224, 224) frames
-    tac_0_f = torch.rand(2, 3, 224, 224) * 2.0 - 1.0
-    tac_prev_f = (tac_0_f + torch.randn(2, 3, 224, 224) * 0.05).clamp(-1.0, 1.0)
-    tac_t_f = (tac_0_f + torch.randn(2, 3, 224, 224) * 0.25).clamp(-1.0, 1.0)
-    pair_f = encoder.build_sparsh_pair(tac_t_f, tac_0_f, tac_prev_f)
+    # Case B: openpi float [-1, 1] native 4:3 (2, 3, 240, 320) frames (NOT 224x224 letterbox)
+    tac_0_f = torch.rand(2, 3, 240, 320) * 2.0 - 1.0
+    tac_prev_f = (tac_0_f + torch.randn(2, 3, 240, 320) * 0.05).clamp(-1.0, 1.0)
+    tac_t_f = (tac_0_f + torch.randn(2, 3, 240, 320) * 0.25).clamp(-1.0, 1.0)
+    pair_f = encoder.build_sparsh_pair(tac_t_f, tac_0_f, tac_prev_f, encoding="openpi_rgb_minus1_1")
     assert pair_f.shape == (2, 6, 320, 240) and float(pair_f.min()) >= 0.0 and float(pair_f.max()) <= 1.0
 
-    # Two tactile views + zero-init view_embed -> (2, 20, 2048) -> Predictor -> z (2, 5, 2048)
+    # Two tactile views -> (2, 26, 2048) -> Predictor -> z (2, 5, 2048)
     g0 = encoder(pair_u8) + view_embed[0].unsqueeze(0)
     g1 = encoder(pair_f) + view_embed[1].unsqueeze(0)
     g = torch.cat([g0, g1], dim=1)
-    assert g.shape == (2, 20, 2048) and torch.isfinite(g).all()
+    assert g.shape == (2, 26, 2048) and torch.isfinite(g).all()
     vl_ctx = torch.randn(2, 16, 2048)
     vl_ctx_mask = torch.ones(2, 16, dtype=torch.bool)
     z = predictor(vl_ctx, g, vl_ctx_mask=vl_ctx_mask)
@@ -149,7 +178,7 @@ def main() -> None:
     encoder.eval()
     predictor.eval()
     with torch.inference_mode():
-        pair_null = encoder.build_sparsh_pair(tac_0_u8, tac_0_u8, tac_0_u8)
+        pair_null = encoder.build_sparsh_pair(tac_0_u8, tac_0_u8, tac_0_u8, encoding="uint8_rgb_0_255")
         assert float((pair_null - 0.5).abs().max()) < 1e-6, "Null diff should be uniform 0.5!"
         g_contact = encoder(pair_u8)
         g_null = encoder(pair_null)
@@ -169,15 +198,18 @@ def main() -> None:
     assert out_rgb.shape == (224, 224, 3) and out_rgb.dtype == np.uint8
     print(f"[6/7] Resize bypass PASS: tac (400,700,3)->{out_tac.shape} (min={int(out_tac.min())}, no black border), rgb (480,640,3)->{out_rgb.shape}")
 
-    # 7. Safetensors N0-base filter check: Sparsh backbone preserved, base tensors updated, predictor reset.
+    # 7. Real production N0->Sparsh checkpoint_io check.
     import tempfile
+    from n0vtla.models_pytorch.checkpoint_io import load_checkpoint_with_mode
 
     class _DummyPolicy(torch.nn.Module):
         def __init__(self, enc, pred):
             super().__init__()
             self.tactile_encoder = enc
             self.tactile_predictor = pred
-            self.base_proj = torch.nn.Linear(4, 4)
+            self.paligemma_with_expert = torch.nn.Linear(4, 4)
+            self.z_proj = torch.nn.Linear(2048, 4)
+            self.z_gate = torch.nn.Parameter(torch.zeros(1))
 
     dummy = _DummyPolicy(encoder, predictor)
     orig_patch_w = dummy.tactile_encoder.backbone.patch_embed.proj.weight.detach().clone()
@@ -185,20 +217,21 @@ def main() -> None:
     synth_n0 = {
         "tactile_encoder.backbone.embeddings.position_embeddings": torch.zeros(1, 1370, 768),
         "tactile_encoder.tactile_proj.weight": torch.full_like(orig_proj_w, 99.0),
-        "base_proj.weight": torch.full((4, 4), 7.0),
-        "base_proj.bias": torch.full((4,), 3.0),
+        "tactile_prior.null_g": torch.full((1, 2048), 88.0),
+        "z_gate": torch.tensor([-0.011612]),
+        "paligemma_with_expert.weight": torch.full((4, 4), 7.0),
+        "paligemma_with_expert.bias": torch.full((4,), 3.0),
     }
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "n0_base.safetensors"
         save_file(synth_n0, str(p))
-        loaded = load_file(str(p), device="cpu")
-        skip_prefixes = ("tactile_encoder.", "tactile_predictor.", "z_proj.")
-        filtered = {k: v for k, v in loaded.items() if not k.startswith(skip_prefixes)}
-        dummy.load_state_dict(filtered, strict=False)
+        load_checkpoint_with_mode(dummy, p, mode="init_from_n0_base")
     assert torch.equal(dummy.tactile_encoder.backbone.patch_embed.proj.weight, orig_patch_w)
-    assert torch.equal(dummy.tactile_encoder.tactile_proj.weight, orig_proj_w)
-    assert torch.equal(dummy.base_proj.weight, torch.full((4, 4), 7.0))
-    print("[7/7] N0-base transfer filter PASS (Sparsh backbone & proj untouched, base weights loaded)")
+    assert float(dummy.z_gate.item()) == 0.0
+    assert not torch.equal(dummy.tactile_encoder.tactile_proj.weight, torch.full_like(orig_proj_w, 99.0))
+    assert not torch.equal(dummy.tactile_predictor.null_g, torch.full((1, 2048), 88.0))
+    assert torch.equal(dummy.paligemma_with_expert.weight, torch.full((4, 4), 7.0))
+    print("[7/7] N0-base checkpoint_io migration PASS (Teacher bit-exact, z_gate=0, predictor reset, base weights loaded)")
 
 
 if __name__ == "__main__":

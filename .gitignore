@@ -36,6 +36,10 @@ credentials*.json
 # Anchored and capitalised to avoid shadowing the n0vtla/ package on
 # case-insensitive filesystems.
 /N0VTLA/
+!/n0vtla/
+!/n0vtla/**
+**/__pycache__/
+**/*.py[cod]
 
 # data / assets (norm stats are computed per-dataset, provided out-of-band)
 # Anchored to the repo root so source packages like src/n0vtla/models/ stay tracked.

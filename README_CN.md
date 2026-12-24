@@ -77,8 +77,9 @@ N0-VTLA/
 
 ## 安装
 
-Python 3.11 + 支持 CUDA 的 GPU。`transformers_replace` 补丁与 DINOv2 缓存两步都是必需的，
-完整流程见 [INSTALL.md](docs/INSTALL.md)。
+训练使用 Python 3.11、支持 CUDA 的 GPU 和 `transformers_replace` 补丁。
+使用自训 [Sparsh Teacher](docs/sparsh_teacher.md) 时选择 `vtla_sparsh_tactile_posttrain`，只需对应的 Teacher 权重和 N0 基座。
+原 DINOv2 配置还需要 DINOv2 缓存，详见 [INSTALL.md](docs/INSTALL.md)。
 
 ```bash
 conda create -n vtla python=3.11 -y && conda activate vtla
