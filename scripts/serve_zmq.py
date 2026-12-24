@@ -57,7 +57,7 @@ request  {"cmd": "predict",                      -> {"status": "ok",
           "observation/right_tactile":  img,     # -> tactile view 1
           ...}                                   # 4 views for sim_dual_arm_tactile
 where ``img`` is PNG/JPG bytes OR an HWC/CHW uint8 array (as nested lists), at its NATIVE
-resolution -- do not pre-resize, the model transform letterboxes to 224x224.
+resolution. RGB is letterboxed to 224x224. Sparsh processes full-frame tactile at 448x256.
 On any failure: {"status": "error", "message": str}.
 
 The camera and tactile key sets are per-config, so the protocol is not identical across
@@ -139,9 +139,8 @@ _SQUASH = os.environ.get("VTLA_SERVE_SQUASH", "").lower() in ("1", "true", "yes"
 def _decode_image(v) -> np.ndarray:
     """bytes(PNG/JPG) | HWC | CHW -> RGB uint8 HWC, at the frame's native resolution.
 
-    Deliberately does NOT resize. The policy's ``model_transforms`` end with
-    ``ResizeImages(224, 224)``, which is ``resize_with_pad``: aspect-preserving, letterboxed
-    with black bars. Handing it the native frame is what training did, so serve and train agree.
+    Keep the native frame for model transforms. RGB uses 224x224 letterboxing.
+    Sparsh computes the two native-resolution differences before full-frame resize.
 
     Squashing here instead would make that step a no-op: the simulator streams 270x480 RGB and
     240x320 tactile, whose letterboxes are 44% and 25% black bars, so the model would receive a

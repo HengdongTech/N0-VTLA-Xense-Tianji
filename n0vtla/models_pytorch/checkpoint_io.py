@@ -284,7 +284,9 @@ def build_sparsh_metadata(model: nn.Module) -> dict[str, Any]:
     else:
         pool_grid_meta = pool_grid
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "tactile_input_hw": list(enc.IMG_SIZE),
+        "tactile_preprocess": "full_frame_cw_uint8_diff127_cv2_linear",
         "tactile_encoder_type": getattr(cfg, "tactile_encoder_type", "dinov2"),
         "tactile_sparsh_ckpt": str(ckpt_path) if ckpt_path else None,
         "tactile_teacher_sha256": ckpt_sha,

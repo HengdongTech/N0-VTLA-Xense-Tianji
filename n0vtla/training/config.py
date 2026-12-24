@@ -18,8 +18,8 @@ import tyro
 import n0vtla.models.model as _model
 import n0vtla.models.pi0_config as pi0_config
 import n0vtla.models.tokenizer as _tokenizer
-import n0vtla.policies.canonical_tactile_policy as canonical_tactile_policy
 import n0vtla.policies.canonical_schema as cs
+import n0vtla.policies.canonical_tactile_policy as canonical_tactile_policy
 import n0vtla.policies.flexiv_policy as flexiv_policy
 import n0vtla.shared.download as _download
 import n0vtla.shared.normalize as _normalize
@@ -27,6 +27,7 @@ import n0vtla.training.droid_rlds_dataset as droid_rlds_dataset
 import n0vtla.training.optimizer as _optimizer
 import n0vtla.training.weight_loaders as weight_loaders
 import n0vtla.transforms as _transforms
+from n0vtla_client.image_tools import SPARSH_TARGET_HW
 
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
@@ -160,7 +161,7 @@ class ModelTransformFactory(GroupFactory):
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
         tac_size = (
-            (320, 240)
+            SPARSH_TARGET_HW
             if getattr(model_config, "tactile_encoder_type", "dinov2") == "sparsh_vitb16"
             else None
         )

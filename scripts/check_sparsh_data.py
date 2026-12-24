@@ -39,7 +39,7 @@ def check(root: Path, *, lazy: bool):
         }), root / "data" / f"{i}.parquet")
     cache = root / "cache" / root.name
     cache.mkdir(parents=True)
-    np.save(cache / f"{key}.npy", np.broadcast_to(np.arange(n, dtype=np.uint8)[:, None, None, None], (n, 48, 36, 3)))
+    np.save(cache / f"{key}.npy", np.broadcast_to(np.arange(n, dtype=np.uint8)[:, None, None, None], (n, 40, 70, 3)))
 
     with patch.object(tokenizer, "PaligemmaTokenizer") as tok:
         tok.return_value.tokenize.return_value = (np.array([1]), np.array([True]))
@@ -56,6 +56,12 @@ def check(root: Path, *, lazy: bool):
         )
         obs, actions = next(iter(data_loader.DataLoaderImpl(data, loader)))
         assert all(img.ndim == 4 for img in obs.images.values())
+        pair = obs.images[train.model.tactile_view_keys[0] + ".sparsh6"]
+        assert pair.shape == (2, 448, 256, 6)
+        # Frame values equal frame indices. Check both the baseline reset and the channel order.
+        np.testing.assert_array_equal(
+            (np.asarray(pair[:, 0, 0, [0, 3]]) * 255).round(), [[131, 130], [130, 128]]
+        )
         assert obs.action_loss_mask.shape == actions.shape == (2, 50, 32)
         assert obs.action_loss_mask.sum((1, 2)).tolist() == [20, 10]
         assert tok.return_value.tokenize.call_args.args[0] == "lift peg"

@@ -58,56 +58,41 @@ def _resize_with_pad_pil(image: Image.Image, height: int, width: int, method: in
     return zero_image
 
 
-def resize_tactile_official_43(
-    images: np.ndarray, height: int = 320, width: int = 240, method=Image.BILINEAR
+SPARSH_TARGET_HW = (448, 256)
+SPARSH_NEUTRAL_BYTE = 127
+SPARSH_NEUTRAL = SPARSH_NEUTRAL_BYTE / 255.0
+
+
+def resize_tactile_full_frame(
+    image: np.ndarray, target_hw: tuple[int, int] = SPARSH_TARGET_HW
 ) -> np.ndarray:
-    """Format tactile images to Sparsh 4:3 portrait geometry (320x240) without black padding.
+    """Orient an HWC uint8 frame and resize it without discarding or distorting the edges."""
+    import cv2
 
-    Matches ``preprocess_official_43``: if landscape (H < W), rotate 90 deg clockwise;
-    center-crop to target aspect ratio (height / width); bilinear resize to (width, height).
-    """
-    arr = convert_to_uint8(np.asarray(images))
-    original_shape = arr.shape
-    flat = arr.reshape(-1, *original_shape[-3:])
-    out = []
-    target_ratio = float(height) / float(width)
-    for im in flat:
-        h, w = im.shape[0], im.shape[1]
-        if h < w:
-            im = np.ascontiguousarray(np.rot90(im, k=-1))
-            h, w = im.shape[0], im.shape[1]
-        if abs((h / w) - target_ratio) > 1e-3:
-            if (h / w) > target_ratio:
-                h2 = max(1, int(round(w * target_ratio)))
-                y0 = max(0, (h - h2) // 2)
-                im = im[y0 : y0 + h2, :]
-            else:
-                w2 = max(1, int(round(h / target_ratio)))
-                x0 = max(0, (w - w2) // 2)
-                im = im[:, x0 : x0 + w2]
-        if im.shape[0] != height or im.shape[1] != width:
-            pil = Image.fromarray(im).resize((width, height), resample=method)
-            im = np.asarray(pil)
-        out.append(im)
-    stacked = np.stack(out)
-    return stacked.reshape(*original_shape[:-3], *stacked.shape[-3:])
+    if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
+        raise ValueError("Tactile resize requires an HWC uint8 RGB frame")
+    h, w = image.shape[:2]
+    height, width = target_hw
+    if min(h, w, height, width) <= 0 or max(h, w) * width != min(h, w) * height:
+        raise ValueError(
+            f"Cannot resize {h}x{w} to {height}x{width} without cropping, padding or distortion. "
+            "For Sparsh use native 7:4 tactile frames (e.g. 400x700)."
+        )
+    if h < w:
+        image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+    return cv2.resize(image, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
-def preprocess_tactile_bgdiff_official_43(
+def preprocess_tactile_full_frame(
     curr: np.ndarray,
     prev: np.ndarray | None,
     bg: np.ndarray,
     *,
-    height: int = 320,
-    width: int = 240,
+    height: int = SPARSH_TARGET_HW[0],
+    width: int = SPARSH_TARGET_HW[1],
     allow_missing_prev_fallback: bool = True,
 ) -> np.ndarray:
-    """Compute signed bgdiff at RAW resolution BEFORE rotate + center crop + bilinear resize.
-
-    Accepts ``uint8`` [0, 255] or ``float32`` [0, 1] HWC images and returns float32 ``[0, 1]``
-    6-channel ``(height, width, 6)`` arrays without intermediate uint8 quantization after diff.
-    """
-    # Import lazily so the standalone RGB client still works without the model package.
+    """Native RGB triplet to float32 HWC6, current then history, without cropping."""
     from n0vtla.models_pytorch.sparsh_preprocess import build_sparsh_pair_numpy
 
     return build_sparsh_pair_numpy(

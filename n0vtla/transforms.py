@@ -354,7 +354,9 @@ class ResizeImages(DataTransformFn):
         masks = data.get("image_mask")
 
         if self.tactile_size is not None and self.tactile_precompute_bgdiff:
-            # Data-side 6-channel Sparsh contract: raw -> float -> signed bgdiff -> rotate/crop/resize -> 6ch [0,1].
+            if self.tactile_size != image_tools.SPARSH_TARGET_HW:
+                raise ValueError(f"Sparsh requires tactile_size={image_tools.SPARSH_TARGET_HW}")
+            # Data-side 6-channel Sparsh contract: raw -> uint8 Teacher bgdiff -> rotate/resize -> 6ch [0,1].
             if masks is None:
                 raise ValueError("Sparsh preprocessing requires current and baseline validity masks")
             th, tw = self.tactile_size
@@ -378,7 +380,7 @@ class ResizeImages(DataTransformFn):
                 s6_key = f"{base_k}.sparsh6"
                 if view_valid:
                     prev_arr = images[pk] if (pk in images and p_valid) else None
-                    resized[s6_key] = image_tools.preprocess_tactile_bgdiff_official_43(
+                    resized[s6_key] = image_tools.preprocess_tactile_full_frame(
                         images[base_k],
                         prev_arr,
                         images[bk],
@@ -390,7 +392,7 @@ class ResizeImages(DataTransformFn):
                         masks[s6_key] = np.bool_(True)
                         masks[f"{base_k}.sparsh6_prev"] = np.bool_(prev_arr is not None)
                 else:
-                    resized[s6_key] = np.full((th, tw, 6), 0.5, dtype=np.float32)
+                    resized[s6_key] = np.full((th, tw, 6), image_tools.SPARSH_NEUTRAL, dtype=np.float32)
                     if masks is not None:
                         masks[s6_key] = np.bool_(False)
                         masks[f"{base_k}.sparsh6_prev"] = np.bool_(False)
@@ -404,7 +406,7 @@ class ResizeImages(DataTransformFn):
         else:
             for k, v in images.items():
                 if self.tactile_size is not None and any(sub in k for sub in self.tactile_key_substrings):
-                    resized[k] = image_tools.resize_tactile_official_43(v, self.tactile_size[0], self.tactile_size[1])
+                    resized[k] = image_tools.resize_tactile_full_frame(image_tools.convert_to_uint8(v), self.tactile_size)
                 else:
                     resized[k] = image_tools.resize_with_pad(v, self.height, self.width)
         data["image"] = resized

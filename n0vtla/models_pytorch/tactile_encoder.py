@@ -28,6 +28,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from n0vtla_client.image_tools import SPARSH_TARGET_HW
+
 
 @runtime_checkable
 class TactileEncoder(Protocol):
@@ -173,6 +175,10 @@ SparshPoolingMode = Literal[
 SparshProjType = Literal["linear", "mlp"]
 
 
+_SPARSH_PATCH_SIZE = 16
+_SPARSH_GRID = (SPARSH_TARGET_HW[0] // _SPARSH_PATCH_SIZE, SPARSH_TARGET_HW[1] // _SPARSH_PATCH_SIZE)
+
+
 def resolve_sparsh_pool_grid(
     pool_grid: int | tuple[int, int] = 3,
     pooling_mode: SparshPoolingMode | None = None,
@@ -186,7 +192,7 @@ def resolve_sparsh_pool_grid(
         if pooling_mode == "register_plus_4x3":
             return "register_plus_4x3", (4, 3)
         if pooling_mode == "full_patch":
-            return "full_patch", (20, 15)
+            return "full_patch", _SPARSH_GRID
         raise ValueError(f"Unsupported pooling_mode={pooling_mode!r}")
 
     if isinstance(pool_grid, int):
@@ -205,8 +211,8 @@ def resolve_sparsh_pool_grid(
             return "register_plus_3x3", (3, 3)
         if (ph, pw) == (4, 3):
             return "register_plus_4x3", (4, 3)
-        if (ph, pw) == (20, 15):
-            return "full_patch", (20, 15)
+        if (ph, pw) == _SPARSH_GRID:
+            return "full_patch", _SPARSH_GRID
         return "register_plus_4x3", (ph, pw)
     raise ValueError(f"Unsupported pool_grid={pool_grid!r}")
 
@@ -214,18 +220,17 @@ def resolve_sparsh_pool_grid(
 class FrozenSparshViTTactileEncoder(nn.Module):
     """Sparsh-Xense ViT-B/16 tactile encoder with configurable pooling & projection.
 
-    Backbone: 6-channel Sparsh ViT-B/16 (320x240, patch 16 -> 20x15 spatial grid,
+    Backbone: 6-channel Sparsh ViT-B/16 (448x256, patch 16 -> 28x16 spatial grid,
     1 register token, sinusoidal pos_embed, frozen).
     Inputs to ``encode_backbone`` / ``forward`` MUST be strict 6-channel background-diff
-    pairs ``[curr_bgdiff, prev_bgdiff]`` in float32 ``[0, 1]`` with shape ``(B, 6, 320, 240)``.
+    pairs ``[curr_bgdiff, prev_bgdiff]`` in float32 ``[0, 1]`` with shape ``(B, 6, 448, 256)``.
     Use ``sparsh_preprocess.build_sparsh_pair(..., encoding=...)`` for raw camera frames.
     """
 
     BACKBONE_DIM = 768
-    IMG_SIZE = (320, 240)
-    PATCH_SIZE = 16
-    GRID_H = 20
-    GRID_W = 15
+    IMG_SIZE = SPARSH_TARGET_HW
+    PATCH_SIZE = _SPARSH_PATCH_SIZE
+    GRID_H, GRID_W = _SPARSH_GRID
     IN_CHANS = 6
     N_TOKENS = 10
 
@@ -325,7 +330,7 @@ class FrozenSparshViTTactileEncoder(nn.Module):
         return pair_6ch
 
     def _pool_spatial(self, spatial_tokens: torch.Tensor) -> torch.Tensor:
-        """Reshape (B, 300, D) patch tokens to (B, D, 20, 15) and pool according to pooling_mode."""
+        """Restore the full-frame patch grid before spatial pooling."""
         if self.pooling_mode == "register_only":
             return spatial_tokens[:, :0, :]
         if self.pooling_mode == "full_patch":
@@ -334,7 +339,7 @@ class FrozenSparshViTTactileEncoder(nn.Module):
         expected = self.GRID_H * self.GRID_W
         if S != expected:
             raise ValueError(
-                f"Unexpected spatial token count S={S} (expected {expected} for 20x15 grid)"
+                f"Unexpected spatial token count S={S} (expected {expected} for {self.GRID_H}x{self.GRID_W} grid)"
             )
         grid = spatial_tokens.transpose(1, 2).reshape(B, D, self.GRID_H, self.GRID_W)
         pooled = F.adaptive_avg_pool2d(grid, self.pool_grid_hw)

@@ -85,9 +85,11 @@ def check_inputs(cfg, data):
     print("PASS  explicit prompt > task and masked MSE/gradient (70/1600 valid)")
     s6 = key + ".sparsh6"
     x = sample["image"][s6]
-    assert x.shape == (320, 240, 6) and x.dtype == np.float32
+    assert x.shape == (448, 256, 6) and x.dtype == np.float32
     assert x[:, :, :3].max() > x[:, :, 3:].max() > 0.5
-    assert not resize(canonical(pack({**raw, full + "_baseline_valid": False})))["image_mask"][s6]
+    invalid = resize(canonical(pack({**raw, full + "_baseline_valid": False})))
+    assert not invalid["image_mask"][s6]
+    assert np.all(invalid["image"][s6] == np.float32(127 / 255))
     missing = {**raw, full + "_prev_dropped": True}
     expect_rejected(lambda: resize(canonical(pack(missing))), "Missing prev tactile frame")
     assert sum(bool(v) for k, v in sample["image_mask"].items() if k.endswith(".sparsh6")) == 1
@@ -116,7 +118,7 @@ def check_inputs(cfg, data):
     server._reset()
     server._predict({**frame(cur, 0.0), "observation/" + late: bg})
     assert served[-1]["image_mask"][late + ".sparsh6"]
-    assert np.all(served[-1]["image"][s6] == 0.5)
+    assert np.all(served[-1]["image"][s6] == np.float32(127 / 255))
     server._reset()
     server._predict({"observation/image": rgb})
     server._predict(frame(cur, 0.1))
@@ -203,6 +205,9 @@ def main():
             path = Path(td)
             save_model(model, str(path / "model.safetensors"))
             meta = io.build_sparsh_metadata(model)
+            assert meta["tactile_input_hw"] == [448, 256]
+            expect_rejected(lambda: io.validate_sparsh_metadata(model, {**meta, "tactile_input_hw": [320, 240]}),
+                            "tactile_input_hw")
             expect_rejected(lambda: io.load_checkpoint_with_mode(model, path, mode="resume_sparsh"), "metadata")
             expect_rejected(lambda: io.validate_sparsh_metadata(model, {**meta, "prev_delta_s": 0.2}), "prev_delta_s")
             (path / io.SPARSH_METADATA_FILENAME).write_text(json.dumps(meta))

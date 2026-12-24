@@ -55,6 +55,7 @@ def main() -> None:
     _ensure_stub_pkg("n0vtla", REPO_ROOT / "n0vtla")
     _ensure_stub_pkg("n0vtla.models_pytorch", REPO_ROOT / "n0vtla/models_pytorch")
 
+    import cv2
     import numpy as np
     from safetensors.torch import save_file, load_file
     from n0vtla_client import image_tools
@@ -144,15 +145,16 @@ def main() -> None:
     tac_prev_u8 = torch.clamp(tac_0_u8.int() + torch.randint(-15, 16, (2, 3, 400, 700)), 0, 255).to(torch.uint8)
     tac_t_u8 = torch.clamp(tac_0_u8.int() + torch.randint(-30, 31, (2, 3, 400, 700)), 0, 255).to(torch.uint8)
     pair_u8 = encoder.build_sparsh_pair(tac_t_u8, tac_0_u8, tac_prev_u8, encoding="uint8_rgb_0_255")
-    assert pair_u8.shape == (2, 6, 320, 240) and pair_u8.dtype == torch.float32
+    assert pair_u8.shape == (2, 6, 448, 256) and pair_u8.dtype == torch.float32
     assert float(pair_u8.min()) >= 0.0 and float(pair_u8.max()) <= 1.0
 
-    # Case B: openpi float [-1, 1] native 4:3 (2, 3, 240, 320) frames (NOT 224x224 letterbox)
-    tac_0_f = torch.rand(2, 3, 240, 320) * 2.0 - 1.0
-    tac_prev_f = (tac_0_f + torch.randn(2, 3, 240, 320) * 0.05).clamp(-1.0, 1.0)
-    tac_t_f = (tac_0_f + torch.randn(2, 3, 240, 320) * 0.25).clamp(-1.0, 1.0)
+    # The openpi path must recover exactly the same camera bytes as the data transform.
+    tac_t_f, tac_0_f, tac_prev_f = [x.float() / 127.5 - 1 for x in (tac_t_u8, tac_0_u8, tac_prev_u8)]
     pair_f = encoder.build_sparsh_pair(tac_t_f, tac_0_f, tac_prev_f, encoding="openpi_rgb_minus1_1")
-    assert pair_f.shape == (2, 6, 320, 240) and float(pair_f.min()) >= 0.0 and float(pair_f.max()) <= 1.0
+    torch.testing.assert_close(pair_f, pair_u8, rtol=0, atol=0)
+    assert (encoder.GRID_H, encoder.GRID_W) == (28, 16)
+    with torch.inference_mode():
+        assert encoder.backbone.forward_features(pair_u8[:1])["x_norm_patchtokens"].shape == (1, 448, 768)
 
     # Two tactile views -> (2, 26, 2048) -> Predictor -> z (2, 5, 2048)
     g0 = encoder(pair_u8) + view_embed[0].unsqueeze(0)
@@ -178,7 +180,7 @@ def main() -> None:
     predictor.eval()
     with torch.inference_mode():
         pair_null = encoder.build_sparsh_pair(tac_0_u8, tac_0_u8, tac_0_u8, encoding="uint8_rgb_0_255")
-        assert float((pair_null - 0.5).abs().max()) < 1e-6, "Null diff should be uniform 0.5!"
+        assert (pair_null == 127 / 255).all(), "Neutral value must match the Teacher uint8 cache"
         g_contact = encoder(pair_u8)
         g_null = encoder(pair_null)
         z_contact = predictor(vl_ctx, g_contact, vl_ctx_mask=vl_ctx_mask)
@@ -188,14 +190,30 @@ def main() -> None:
         assert g_delta > 0.0 and z_delta > 0.0
         print(f"[5/7] Causal sensitivity PASS: ||g_contact-g_null||={g_delta:.4f}, ||z_contact-z_null||={z_delta:.4f}")
 
-    # 6. Pre-resize geometry test: RGB -> (224,224,3), tactile (400,700,3) -> (320,240,3) with NO zero border.
-    raw_tac = np.random.randint(40, 220, size=(400, 700, 3), dtype=np.uint8)
-    raw_rgb = np.random.randint(40, 220, size=(480, 640, 3), dtype=np.uint8)
-    out_tac = image_tools.resize_tactile_official_43(raw_tac, 320, 240)
+    # 6. Independent Teacher reference, retaining both sides of the original field.
+    def reference(frame, base):
+        diff = frame.astype(np.int32) - base.astype(np.int32)
+        u8 = np.uint8(np.clip(diff / 255.0 + 0.5, 0, 1) * 255.0)
+        return cv2.resize(np.rot90(u8, -1), (256, 448), interpolation=cv2.INTER_LINEAR)
+
+    curr, bg, prev = [x[0].permute(1, 2, 0).numpy().copy() for x in (tac_t_u8, tac_0_u8, tac_prev_u8)]
+    bg[:, :10], bg[:, -10:] = 0, 255
+    curr[:, :10], curr[:, -10:] = 255, 0
+    expected = np.concatenate([reference(curr, bg), reference(prev, bg)], axis=-1).astype(np.float32) / 255
+    actual = image_tools.preprocess_tactile_full_frame(curr, prev, bg)
+    np.testing.assert_array_equal(actual, expected)
+    assert (actual[0, :, :3] == 1).all() and (actual[-1, :, :3] == 0).all()
+    np.testing.assert_array_equal(
+        image_tools.preprocess_tactile_full_frame(*(np.rot90(a, -1) for a in (curr, prev, bg))), expected
+    )
+    for shape in [(224, 224, 3), (320, 240, 3)]:
+        bad = np.zeros(shape, dtype=np.uint8)
+        with np.testing.assert_raises_regex(ValueError, "7:4"):
+            image_tools.preprocess_tactile_full_frame(bad, bad, bad)
+    raw_rgb = np.full((480, 640, 3), 150, dtype=np.uint8)
     out_rgb = image_tools.resize_with_pad(raw_rgb, 224, 224)
-    assert out_tac.shape == (320, 240, 3) and out_tac.dtype == np.uint8 and int(out_tac.min()) >= 35
-    assert out_rgb.shape == (224, 224, 3) and out_rgb.dtype == np.uint8
-    print(f"[6/7] Resize bypass PASS: tac (400,700,3)->{out_tac.shape} (min={int(out_tac.min())}, no black border), rgb (480,640,3)->{out_rgb.shape}")
+    assert out_rgb.shape == (224, 224, 3) and (out_rgb[28:196] == 150).all() and not out_rgb[:28].any()
+    print("[6/7] Full-frame Teacher pixels, both edges, portrait, invalid aspect and RGB padding PASS")
 
     # 7. Real production N0->Sparsh checkpoint_io check.
     import tempfile

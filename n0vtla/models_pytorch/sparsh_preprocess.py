@@ -1,13 +1,4 @@
-"""Explicit Sparsh-DINO tactile preprocessing contract (pure PyTorch + NumPy/PIL).
-
-Enforces the Sparsh-DINO v1 Teacher preprocessing pipeline without heuristics:
-1. Explicit input encoding validation (no min/max batch guessing).
-2. Explicit finite, dtype, channel-order, and shape checks (avoiding CUDA host sync by default).
-3. Placeholder masking before validation/normalization so invalid views cannot affect valid ones.
-4. Exact order: raw frames -> explicit unit float [0, 1] -> signed background diff (+0.5, clip [0, 1])
-   -> rotate 90 deg CW if landscape (H < W) -> center crop to 4:3 -> bilinear resize to (320, 240)
-   -> 6-channel concat([curr_bgdiff, prev_bgdiff]).
-"""
+"""UMI Sparsh input: Teacher uint8 difference and OpenCV interpolation, full 7:4 field of view."""
 
 from __future__ import annotations
 
@@ -17,7 +8,8 @@ from typing import Literal
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+
+from n0vtla_client import image_tools
 
 TactileInputEncoding = Literal[
     "uint8_rgb_0_255",
@@ -30,8 +22,8 @@ VALID_TACTILE_ENCODINGS: tuple[str, ...] = (
     "openpi_rgb_minus1_1",
 )
 
-TACTILE_TARGET_HW: tuple[int, int] = (320, 240)
-NEUTRAL_BGDIFF_VALUE: float = 0.5
+TACTILE_TARGET_HW = image_tools.SPARSH_TARGET_HW
+NEUTRAL_BGDIFF_VALUE = image_tools.SPARSH_NEUTRAL
 
 
 def compute_file_sha256(path: str | Path, *, chunk_size: int = 8 * 1024 * 1024) -> str:
@@ -151,77 +143,32 @@ def convert_tactile_to_unit_float(
     return out
 
 
-def compute_bgdiff(curr_01: torch.Tensor, bg_01: torch.Tensor) -> torch.Tensor:
-    """Compute signed background difference in Sparsh Teacher convention: clip((curr - bg) + 0.5, 0, 1)."""
-    if curr_01.shape != bg_01.shape:
-        raise ValueError(
-            f"curr and bg shape mismatch in compute_bgdiff: {tuple(curr_01.shape)} vs {tuple(bg_01.shape)}"
+def _rgb_bytes(
+    frames: torch.Tensor,
+    encoding: TactileInputEncoding,
+    valid: torch.Tensor,
+    strict_validation: bool | None,
+) -> np.ndarray:
+    """Undo explicit pixel encoding, preserving exact camera bytes on the common uint8 path."""
+    if encoding != "uint8_rgb_0_255" or frames.dtype != torch.uint8:
+        unit = convert_tactile_to_unit_float(
+            frames, encoding=encoding, valid_mask=valid, strict_validation=strict_validation
         )
-    return torch.clamp((curr_01.float() - bg_01.float()) + 0.5, 0.0, 1.0)
+        frames = (unit * 255).round().to(torch.uint8)
+    return frames.permute(0, 2, 3, 1).cpu().numpy()
 
 
-def check_sparsh_input_geometry(
-    height: int,
-    width: int,
-    *,
-    allow_square_letterbox: bool = False,
-) -> None:
-    """Reject likely letterboxed 224x224 inputs unless explicitly opted in for legacy tests."""
-    if not allow_square_letterbox and height == 224 and width == 224:
-        raise ValueError(
-            "Received 224x224 tactile image for Sparsh preprocessing. "
-            "224x224 letterboxed square tensors lose aspect/resolution and are disallowed in production; "
-            "pass raw tactile resolution (e.g. 480x640 / 400x700) or 320x240 directly."
-        )
-
-
-def preprocess_official_43_torch(
-    img_bchw: torch.Tensor,
-    *,
-    target_hw: tuple[int, int] = TACTILE_TARGET_HW,
-    antialias: bool = False,
-    allow_square_letterbox: bool = False,
-) -> torch.Tensor:
-    """Rotate 90 deg CW if landscape (H < W), center-crop to target aspect ratio, bilinear resize to (H, W).
-
-    Args:
-        img_bchw: Float tensor of shape ``(B, C, H, W)``.
-        target_hw: Target ``(height, width)``, defaults to ``(320, 240)``.
-        antialias: Passed to ``F.interpolate(..., mode='bilinear', align_corners=False)``.
-    """
-    if img_bchw.ndim != 4:
-        raise ValueError(f"Expected 4D BCHW tensor, got shape {tuple(img_bchw.shape)}")
-    target_h, target_w = int(target_hw[0]), int(target_hw[1])
-    h, w = int(img_bchw.shape[-2]), int(img_bchw.shape[-1])
-    check_sparsh_input_geometry(h, w, allow_square_letterbox=allow_square_letterbox)
-
-    x = img_bchw.to(dtype=torch.float32)
-    if h < w:
-        # Rotate 90 degrees clockwise in (H, W) plane: equivalent to np.rot90(..., k=-1).
-        x = torch.rot90(x, k=-1, dims=(-2, -1)).contiguous()
-        h, w = int(x.shape[-2]), int(x.shape[-1])
-
-    target_ratio = float(target_h) / float(target_w)
-    cur_ratio = float(h) / float(w)
-    if abs(cur_ratio - target_ratio) > 1e-3:
-        if cur_ratio > target_ratio:
-            h2 = max(1, int(round(w * target_ratio)))
-            y0 = max(0, (h - h2) // 2)
-            x = x[..., y0 : y0 + h2, :]
-        else:
-            w2 = max(1, int(round(h / target_ratio)))
-            x0 = max(0, (w - w2) // 2)
-            x = x[..., :, x0 : x0 + w2]
-
-    if int(x.shape[-2]) != target_h or int(x.shape[-1]) != target_w:
-        x = F.interpolate(
-            x,
-            size=(target_h, target_w),
-            mode="bilinear",
-            align_corners=False,
-            antialias=antialias,
-        )
-    return x
+def _full_frame_diff(frames: np.ndarray, baseline: np.ndarray, valid: torch.Tensor) -> torch.Tensor:
+    """Return BCHW float32 on the caller's device. OpenCV must see uint8 before resizing."""
+    neutral = image_tools.SPARSH_NEUTRAL_BYTE
+    out = np.full((len(frames), *TACTILE_TARGET_HW, 3), neutral, dtype=np.uint8)
+    for i in np.flatnonzero(valid.cpu().numpy()):
+        # Exact for integer RGB: uint8(clip((frame - bg) / 255 + 0.5, 0, 1) * 255).
+        diff = frames[i].astype(np.int32) - baseline[i]
+        diff = np.clip(diff + neutral, 0, 255).astype(np.uint8)
+        out[i] = image_tools.resize_tactile_full_frame(diff)
+    result = torch.from_numpy(out).permute(0, 3, 1, 2)
+    return result.to(device=valid.device, dtype=torch.float32).div_(255.0)
 
 
 def build_sparsh_pair(
@@ -238,24 +185,16 @@ def build_sparsh_pair(
     bg_valid: torch.Tensor | None = None,
     allow_missing_prev_fallback: bool = True,
     target_hw: tuple[int, int] = TACTILE_TARGET_HW,
-    antialias: bool = False,
     strict_validation: bool | None = None,
-    allow_square_letterbox: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
     """Build Sparsh Teacher 6-channel input ``[curr_bgdiff, prev_bgdiff]`` with explicit encoding & masks.
 
-    Exact processing order:
-    1. Validate explicit input encodings and convert valid rows to float32 ``[0, 1]``.
-    2. Compute signed background difference ``clip((curr - bg) + 0.5, 0, 1)`` BEFORE geometric crop/resize.
-    3. Rotate 90 deg CW (if landscape), center-crop 4:3, bilinear resize to ``target_hw=(320, 240)``.
-    4. Resolve ``prev`` per-sample using ``prev_valid``; if ``prev`` is missing or invalid on a valid view:
-       - when ``allow_missing_prev_fallback=True``, copy ``curr_bgdiff`` and record fallback count;
-       - when ``allow_missing_prev_fallback=False``, raise ``ValueError``.
-    5. For rows where ``view_valid = curr_valid & bg_valid`` is False, fill output with neutral ``0.5``.
-
-    Returns:
-        ``(pair_6ch, view_valid_mask, stats)`` where ``pair_6ch`` has shape ``(B, 6, target_h, target_w)``.
+    Restore camera bytes, subtract the baseline and quantize at native resolution.
+    Rotate landscape images clockwise and resize the entire field with OpenCV INTER_LINEAR.
+    Invalid views are neutral (127/255) and masked. Missing history is copied only if enabled.
     """
+    if target_hw != TACTILE_TARGET_HW:
+        raise ValueError(f"Expected Sparsh target_hw={TACTILE_TARGET_HW}, got {target_hw}")
     curr_bchw = _ensure_bchw_3ch(curr, layout=layout)
     bg_bchw = _ensure_bchw_3ch(bg, layout=layout)
     if curr_bchw.shape != bg_bchw.shape:
@@ -278,28 +217,9 @@ def build_sparsh_pair(
     assert c_mask is not None and b_mask is not None
     view_valid = c_mask & b_mask
 
-    curr_01 = convert_tactile_to_unit_float(
-        curr_bchw,
-        encoding=encoding,
-        layout="bchw",
-        valid_mask=view_valid,
-        strict_validation=strict_validation,
-    )
-    bg_01 = convert_tactile_to_unit_float(
-        bg_bchw,
-        encoding=bg_encoding or encoding,
-        layout="bchw",
-        valid_mask=view_valid,
-        strict_validation=strict_validation,
-    )
-
-    curr_diff_raw = compute_bgdiff(curr_01, bg_01)
-    curr_diff = preprocess_official_43_torch(
-        curr_diff_raw,
-        target_hw=target_hw,
-        antialias=antialias,
-        allow_square_letterbox=allow_square_letterbox,
-    )
+    curr_u8 = _rgb_bytes(curr_bchw, encoding, view_valid, strict_validation)
+    bg_u8 = _rgb_bytes(bg_bchw, bg_encoding or encoding, view_valid, strict_validation)
+    curr_diff = _full_frame_diff(curr_u8, bg_u8, view_valid)
 
     stats = {
         "batch_size": batch_size,
@@ -327,20 +247,8 @@ def build_sparsh_pair(
             else (_normalize_valid_mask(prev_valid, batch_size, device) & view_valid)
         )
         assert p_mask is not None
-        prev_01 = convert_tactile_to_unit_float(
-            prev_bchw,
-            encoding=prev_encoding or encoding,
-            layout="bchw",
-            valid_mask=p_mask,
-            strict_validation=strict_validation,
-        )
-        prev_diff_raw = compute_bgdiff(prev_01, bg_01)
-        prev_diff = preprocess_official_43_torch(
-            prev_diff_raw,
-            target_hw=target_hw,
-            antialias=antialias,
-            allow_square_letterbox=allow_square_letterbox,
-        )
+        prev_u8 = _rgb_bytes(prev_bchw, prev_encoding or encoding, p_mask, strict_validation)
+        prev_diff = _full_frame_diff(prev_u8, bg_u8, p_mask)
         need_fallback = view_valid & (~p_mask)
         if not allow_missing_prev_fallback:
             if need_fallback.any():
@@ -352,9 +260,6 @@ def build_sparsh_pair(
             stats["prev_fallback_count"] = int(need_fallback.sum().item())
 
     pair_6ch = torch.cat([curr_diff, prev_diff], dim=1)
-    # Neutral fill (0.5) on invalid samples prevents uninitialized / poisoned placeholders.
-    neutral = torch.full((), NEUTRAL_BGDIFF_VALUE, dtype=pair_6ch.dtype, device=device)
-    pair_6ch = torch.where(view_valid[:, None, None, None], pair_6ch, neutral)
     return pair_6ch, view_valid, stats
 
 
@@ -369,7 +274,7 @@ def build_sparsh_pair_numpy(
 ) -> np.ndarray:
     """Data-transform helper: raw HWC (or BHWC) numpy arrays -> [..., H, W, 6] float32 [0, 1].
 
-    Computes bgdiff BEFORE geometric rotate/crop/resize, matching ``build_sparsh_pair``.
+    Computes bgdiff BEFORE full-frame rotation and resize, matching ``build_sparsh_pair``.
     """
     curr_arr = np.asarray(curr)
     bg_arr = np.asarray(bg)
